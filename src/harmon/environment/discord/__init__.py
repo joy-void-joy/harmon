@@ -1,1 +1,1 @@
-"""Discord bot environment for the coaching agent."""
+"""Discord bot environment for the agent."""

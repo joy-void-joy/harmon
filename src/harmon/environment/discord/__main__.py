@@ -1,4 +1,4 @@
-"""Entry point for the Discord coaching bot.
+"""Entry point for the Discord bot.
 
 Usage:
     uv run python -m harmon.environment.discord

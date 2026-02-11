@@ -123,7 +123,8 @@ def list_sessions(user_id: str) -> list[str]:
     if not user_dir.exists():
         return []
     sessions = [
-        d.name for d in user_dir.iterdir()
+        d.name
+        for d in user_dir.iterdir()
         if d.is_dir() and (d / "conversation.json").exists()
     ]
     return sorted(sessions, reverse=True)
