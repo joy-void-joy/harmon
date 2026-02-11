@@ -10,7 +10,7 @@ Key patterns:
 5. Export to os.environ for external libraries
 
 Usage:
-    from loop.agent.config import settings
+    from harmon.agent.config import settings
     print(settings.model)
 """
 
@@ -46,10 +46,6 @@ class Settings(BaseSettings):
         """
         missing = []
 
-        # TODO: Add checks for your optional API keys
-        # if not self.some_api_key:
-        #     missing.append("SOME_API_KEY")
-
         if missing:
             logger.warning(
                 "Missing API keys (some tools may fail): %s", ", ".join(missing)
@@ -65,29 +61,23 @@ class Settings(BaseSettings):
         description="Anthropic API key (required)",
     )
 
-    # ==========================================================================
-    # OPTIONAL API KEYS (tools degrade gracefully without these)
-    # ==========================================================================
-
-    # TODO: Add optional API keys for your domain
-    # exa_api_key: str | None = Field(
-    #     default=None,
-    #     validation_alias="EXA_API_KEY",
-    #     description="Exa search API key",
-    # )
+    discord_bot_token: str = Field(
+        validation_alias="DISCORD_BOT_TOKEN",
+        description="Discord bot token (required)",
+    )
 
     # ==========================================================================
     # MODEL SETTINGS
     # ==========================================================================
 
     model: str = Field(
-        default="claude-sonnet-4-20250514",
+        default="claude-opus-4-6",
         validation_alias="AGENT_MODEL",
         description="Claude model to use",
     )
 
     max_thinking_tokens: int | None = Field(
-        default=None,
+        default=128_000 - 1,
         validation_alias="AGENT_MAX_THINKING_TOKENS",
         description="Max thinking tokens (None = model default)",
     )
@@ -148,7 +138,6 @@ settings = Settings.model_validate({})
 # (libraries that read directly from env rather than using settings)
 _ENV_EXPORTS = [
     ("ANTHROPIC_API_KEY", settings.anthropic_api_key),
-    # TODO: Add other keys your external libraries need
 ]
 
 for env_name, value in _ENV_EXPORTS:

@@ -13,8 +13,8 @@ This package contains reusable abstractions that rarely change:
 Domain-specific code belongs in loop.agent, not here.
 """
 
-from loop.lib.cache import TTLCache, api_cache, cached, clear_cache, get_cache_stats
-from loop.lib.history import (
+from harmon.lib.cache import TTLCache, api_cache, cached, clear_cache, get_cache_stats
+from harmon.lib.history import (
     format_history_for_context,
     get_latest_session,
     list_all_sessions,
@@ -22,15 +22,15 @@ from loop.lib.history import (
     save_session,
     update_session_metadata,
 )
-from loop.lib.hooks import (
+from harmon.lib.hooks import (
     HookEventType,
     HooksConfig,
     create_permission_hooks,
     create_post_tool_hooks,
     merge_hooks,
 )
-from loop.lib.mcp import create_sdk_mcp_server, tool
-from loop.lib.metrics import (
+from harmon.lib.mcp import create_sdk_mcp_server, tool
+from harmon.lib.metrics import (
     MetricsCollector,
     ToolMetrics,
     get_metrics_summary,
@@ -38,17 +38,17 @@ from loop.lib.metrics import (
     reset_metrics,
     tracked,
 )
-from loop.lib.notes import NotesConfig, path_is_under, setup_notes
-from loop.lib.responses import mcp_error, mcp_response, mcp_success
-from loop.lib.scoring import (
+from harmon.lib.notes import NotesConfig, path_is_under, setup_notes
+from harmon.lib.responses import mcp_error, mcp_response, mcp_success
+from harmon.lib.scoring import (
     append_score_row,
     read_scores_csv,
     read_scores_for_task,
     read_scores_for_version,
     rebuild_scores_csv,
 )
-from loop.lib.retry import with_retry
-from loop.lib.trace import (
+from harmon.lib.retry import with_retry
+from harmon.lib.trace import (
     TraceLogger,
     format_block_markdown,
     normalize_content,

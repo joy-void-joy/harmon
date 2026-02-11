@@ -1,6 +1,6 @@
 """Tests for ToolPolicy class."""
 
-from loop.agent.tool_policy import BUILTIN_TOOLS, ToolPolicy
+from harmon.agent.tool_policy import BUILTIN_TOOLS, ToolPolicy
 
 
 class TestToolPolicyToolSets:
