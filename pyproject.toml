@@ -17,6 +17,9 @@ dependencies = [
     "typer>=0.21.1",
 ]
 
+[project.scripts]
+harmon = "harmon.environment.discord.__main__:main"
+
 [dependency-groups]
 dev = [
     "pyright>=1.1.408",

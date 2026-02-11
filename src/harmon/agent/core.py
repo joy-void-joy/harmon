@@ -28,8 +28,8 @@ from claude_agent_sdk import (
     tool,
 )
 
-from loop.agent.config import settings
-from loop.agent.models import (
+from harmon.agent.config import settings
+from harmon.agent.models import (
     IdeasInput,
     Message,
     NotesInput,
@@ -40,8 +40,8 @@ from loop.agent.models import (
     SleepInput,
     UserProfile,
 )
-from loop.agent.prompts import build_system_prompt
-from loop.lib.trace import TraceLogger, print_block
+from harmon.agent.prompts import build_system_prompt
+from harmon.lib.trace import TraceLogger, print_block
 
 logger = logging.getLogger(__name__)
 

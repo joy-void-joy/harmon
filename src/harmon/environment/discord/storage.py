@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from loop.agent.models import Conversation, Message, UserProfile
+from harmon.agent.models import Conversation, Message, UserProfile
 
 logger = logging.getLogger(__name__)
 

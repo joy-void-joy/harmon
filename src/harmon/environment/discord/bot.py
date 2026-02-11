@@ -12,9 +12,9 @@ from datetime import datetime
 import discord
 from discord import app_commands
 
-from loop.agent.core import AgentSession
-from loop.agent.models import Conversation, Message
-from loop.environment.discord.storage import (
+from harmon.agent.core import AgentSession
+from harmon.agent.models import Conversation, Message
+from harmon.environment.discord.storage import (
     create_session,
     get_or_create_active_session,
     get_or_create_profile,
@@ -184,7 +184,7 @@ class CoachingBot(discord.Client):
                 )
                 return
 
-            from loop.environment.discord.storage import get_active_session
+            from harmon.environment.discord.storage import get_active_session
 
             active = get_active_session(user_id)
             lines = []

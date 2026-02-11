@@ -4,7 +4,7 @@ The base prompt establishes the active listening style.
 Users can override or extend it via /profile.
 """
 
-from loop.agent.models import UserProfile
+from harmon.agent.models import UserProfile
 
 
 DEFAULT_SYSTEM_PROMPT = """\

@@ -1,13 +1,13 @@
 """Entry point for the Discord coaching bot.
 
 Usage:
-    uv run python -m loop.environment.discord
+    uv run python -m harmon.environment.discord
 """
 
 import logging
 
-from loop.agent.config import settings
-from loop.environment.discord.bot import create_bot
+from harmon.agent.config import settings
+from harmon.environment.discord.bot import create_bot
 
 logging.basicConfig(
     level=logging.INFO,
