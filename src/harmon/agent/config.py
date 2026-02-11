@@ -15,7 +15,6 @@ Usage:
 """
 
 import logging
-import os
 from typing import Self
 
 from pydantic import Field, model_validator
@@ -26,9 +25,6 @@ logger = logging.getLogger(__name__)
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables.
-
-    External API keys use standard names (e.g., ANTHROPIC_API_KEY) for
-    compatibility with external libraries.
 
     Agent-specific settings use a prefix (e.g., AGENT_MODEL).
     """
@@ -55,11 +51,6 @@ class Settings(BaseSettings):
     # ==========================================================================
     # REQUIRED SETTINGS
     # ==========================================================================
-
-    anthropic_api_key: str = Field(
-        validation_alias="ANTHROPIC_API_KEY",
-        description="Anthropic API key (required)",
-    )
 
     discord_bot_token: str = Field(
         validation_alias="DISCORD_BOT_TOKEN",
@@ -134,12 +125,3 @@ class Settings(BaseSettings):
 # Singleton instance
 settings = Settings.model_validate({})
 
-# Export API keys to os.environ for external libraries
-# (libraries that read directly from env rather than using settings)
-_ENV_EXPORTS = [
-    ("ANTHROPIC_API_KEY", settings.anthropic_api_key),
-]
-
-for env_name, value in _ENV_EXPORTS:
-    if value and env_name not in os.environ:
-        os.environ[env_name] = value
