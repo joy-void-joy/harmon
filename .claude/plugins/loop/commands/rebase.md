@@ -9,11 +9,16 @@ Clean up commit history into meaningful atomic commits and create a pull request
 
 ## Your Task
 
-1. Analyze the current branch's commits
-2. Propose a clean commit structure
-3. Create a rebase plan
-4. Execute the rebase
-5. Open a PR
+1. Sync settings (merge local overrides, unify hook patterns)
+2. Analyze the current branch's commits
+3. Propose a clean commit structure
+4. Create a rebase plan
+5. Execute the rebase
+6. Open a PR
+
+## Phase 0: Sync Settings
+
+Run `/loop:sync-settings` to merge any local settings overrides and ensure permission patterns are in the right place before pushing.
 
 ## Phase 1: Analyze Current State
 
