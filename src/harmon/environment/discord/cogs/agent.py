@@ -7,7 +7,8 @@ import discord
 from discord.ext import commands
 
 from harmon.agent.core import AgentSession
-from harmon.agent.models import Conversation, Message
+from harmon.agent.models import AttachmentInfo, Conversation, Message
+from harmon.lib.attachments import save_attachment
 from harmon.environment.discord.storage import (
     get_or_create_active_session,
     get_or_create_profile,
@@ -38,7 +39,7 @@ class AgentCog(commands.Cog):
         if user_id in self._sessions:
             return self._sessions[user_id]
 
-        profile = get_or_create_profile(user_id, display_name)
+        get_or_create_profile(user_id, display_name)
         conversation = get_or_create_active_session(user_id)
 
         async def on_send(text: str) -> None:
@@ -57,9 +58,10 @@ class AgentCog(commands.Cog):
         session = await AgentSession.create(
             user_id=user_id,
             session_id=conversation.session_id,
-            profile=profile,
+            display_name=display_name,
             on_send=on_send,
             on_persist=on_persist,
+            on_typing=channel.typing,
         )
         self._sessions[user_id] = session
         return session
@@ -82,7 +84,40 @@ class AgentCog(commands.Cog):
         channel = message.channel
 
         session = await self._get_or_create_session(user_id, display_name, channel)
-        await session.send_message(message.content)
+
+        attachments: list[AttachmentInfo] | None = None
+        if message.attachments:
+            attachments = [
+                await save_attachment(
+                    filename=att.filename,
+                    content_type=att.content_type,
+                    size=att.size,
+                    url=att.url,
+                    read_fn=att.read,
+                    dest_dir=session.tmp_path,
+                )
+                for att in message.attachments
+            ]
+
+        await session.send_message(message.content, attachments=attachments)
+
+    @commands.Cog.listener()
+    async def on_typing(
+        self,
+        channel: discord.abc.Messageable,
+        user: discord.User | discord.Member,
+        _when: datetime,
+    ) -> None:
+        """Notify agent session when user starts typing."""
+        logger.debug("on_typing: user=%s channel=%s type=%s", user.id, channel, type(channel).__name__)
+        if user.bot:
+            return
+        if not isinstance(channel, discord.DMChannel):
+            return
+        session = self._sessions.get(str(user.id))
+        if session:
+            logger.info("Typing event from %s", user.id)
+            session.notify_typing()
 
 
 async def setup(bot: commands.Bot) -> None:

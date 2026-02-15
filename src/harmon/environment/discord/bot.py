@@ -11,6 +11,7 @@ EXTENSIONS = [
     "harmon.environment.discord.cogs.agent",
     "harmon.environment.discord.cogs.profile",
     "harmon.environment.discord.cogs.sessions",
+    "harmon.environment.discord.cogs.parts",
 ]
 
 
