@@ -12,9 +12,9 @@ Built with Python 3.13+ and the Claude Agent SDK. Uses `uv` as the package manag
 
 ### Key Concepts
 
-- **Loop Package** (`src/loop/`): The package containing all code for the self-improving agent.
-  - **Agent Subpackage** (`src/loop/agent/`): The agent code that the feedback loop improves. Contains core orchestration, tools, subagents, and configuration.
-  - **Environment Subpackage** (`src/loop/environment/`): Domain-specific scaffolding (user interaction, game logic, etc.). Evolves with application requirements, but not via the feedback loop.
+- **Harmon Package** (`src/harmon/`): The package containing all code for the self-improving agent.
+  - **Agent Subpackage** (`src/harmon/agent/`): The agent code that the feedback loop improves. Contains core orchestration, tools, subagents, and configuration.
+  - **Environment Subpackage** (`src/harmon/environment/`): Domain-specific scaffolding (user interaction, game logic, etc.). Evolves with application requirements, but not via the feedback loop.
 - **Three-Level Meta Analysis**: Object (agent behavior), Meta (agent self-tracking), Meta-Meta (feedback loop process).
 
 ---
@@ -24,24 +24,24 @@ Built with Python 3.13+ and the Claude Agent SDK. Uses `uv` as the package manag
 ## Reference Files
 
 **Agent (customize for your domain):**
-- **src/loop/agent/core.py**: Main agent orchestration
-- **src/loop/agent/config.py**: Configuration via pydantic-settings
-- **src/loop/agent/models.py**: Output models
-- **src/loop/agent/subagents.py**: Subagent definitions
-- **src/loop/agent/tool_policy.py**: Conditional tool availability
-- **src/loop/agent/tools/example.py**: Example MCP tools
+- **src/harmon/agent/core.py**: Main agent orchestration
+- **src/harmon/agent/config.py**: Configuration via pydantic-settings
+- **src/harmon/agent/models.py**: Output models
+- **src/harmon/agent/subagents.py**: Subagent definitions
+- **src/harmon/agent/tool_policy.py**: Conditional tool availability
+- **src/harmon/agent/tools/example.py**: Example MCP tools
 
 **Library (reusable abstractions):**
-- **src/loop/lib/hooks.py**: Hook utilities and composition
-- **src/loop/lib/trace.py**: Trace logging, output formatting, color-coded console display
-- **src/loop/lib/metrics.py**: Tool call tracking
-- **src/loop/lib/scoring.py**: CSV result tracking and score generation
+- **src/harmon/lib/hooks.py**: Hook utilities and composition
+- **src/harmon/lib/trace.py**: Trace logging, output formatting, color-coded console display
+- **src/harmon/lib/metrics.py**: Tool call tracking
+- **src/harmon/lib/scoring.py**: CSV result tracking and score generation
 
 **Top-level:**
-- **src/loop/version.py**: Agent version tracking (bump on behavior changes)
+- **src/harmon/version.py**: Agent version tracking (bump on behavior changes)
 
 **Environment:**
-- **src/loop/environment/cli/__main__.py**: Typer CLI with `run` and `loop` (batch + auto-commit) commands
+- **src/harmon/environment/cli/__main__.py**: Typer CLI with `run` and `loop` (batch + auto-commit) commands
 
 ## Commands
 
@@ -129,34 +129,34 @@ The `/loop:init` command walks you through customizing the template for your dom
 
 ### Step 2: Customize Models
 
-Edit `src/loop/agent/models.py`:
+Edit `src/harmon/agent/models.py`:
 - `AgentOutput`: Your agent's structured output format
 - `Factor`: Reasoning factors that influence outputs
 - `SessionResult`: Complete session data for feedback analysis
 
 ### Step 3: Define Subagents
 
-Edit `src/loop/agent/subagents.py`:
+Edit `src/harmon/agent/subagents.py`:
 - Create specialized subagents for focused tasks
 - Define which tools each subagent can use
 - Choose appropriate models (cheaper for simple tasks)
 
 ### Step 4: Configure Tools
 
-Edit `src/loop/agent/tool_policy.py`:
+Edit `src/harmon/agent/tool_policy.py`:
 - Define tool sets that require API keys
 - Implement conditional availability logic
 - Add MCP server configurations
 
 ### Step 5: Customize Scoring
 
-Edit `src/loop/lib/scoring.py`:
+Edit `src/harmon/lib/scoring.py`:
 - Add domain-specific columns to `CSV_COLUMNS`
 - Customize `build_score_row()` for your output format
 
 ### Step 6: Set Agent Version
 
-Edit `src/loop/version.py`:
+Edit `src/harmon/version.py`:
 - Set initial `AGENT_VERSION`
 - Bump on behavior changes (prompts, tools, subagents)
 
@@ -585,7 +585,7 @@ Settings in `.env.local` override `.env`.
 
 ### Settings
 
-Configuration is loaded via pydantic-settings. See `src/loop/agent/config.py` for all options.
+Configuration is loaded via pydantic-settings. See `src/harmon/agent/config.py` for all options.
 
 ---
 
