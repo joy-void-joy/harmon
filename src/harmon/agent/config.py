@@ -124,4 +124,3 @@ class Settings(BaseSettings):
 
 # Singleton instance
 settings = Settings.model_validate({})
-

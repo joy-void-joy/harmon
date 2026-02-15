@@ -96,23 +96,27 @@ def analyze_sessions(sessions: list[dict]) -> list[SessionFeedback]:
 
         avg_user_len = (
             sum(len(m.get("content", "")) for m in user_msgs) / len(user_msgs)
-            if user_msgs else 0
+            if user_msgs
+            else 0
         )
         avg_assistant_len = (
             sum(len(m.get("content", "")) for m in assistant_msgs) / len(assistant_msgs)
-            if assistant_msgs else 0
+            if assistant_msgs
+            else 0
         )
 
-        results.append(SessionFeedback(
-            session_id=session.get("session_id", ""),
-            user_id=session.get("_user_id", ""),
-            timestamp=session.get("updated_at", ""),
-            message_count=len(messages),
-            user_message_count=len(user_msgs),
-            assistant_message_count=len(assistant_msgs),
-            avg_user_message_length=avg_user_len,
-            avg_assistant_message_length=avg_assistant_len,
-        ))
+        results.append(
+            SessionFeedback(
+                session_id=session.get("session_id", ""),
+                user_id=session.get("_user_id", ""),
+                timestamp=session.get("updated_at", ""),
+                message_count=len(messages),
+                user_message_count=len(user_msgs),
+                assistant_message_count=len(assistant_msgs),
+                avg_user_message_length=avg_user_len,
+                avg_assistant_message_length=avg_assistant_len,
+            )
+        )
 
     return results
 
@@ -123,16 +127,24 @@ def compute_metrics(results: list[SessionFeedback]) -> FeedbackMetrics:
     avg_messages = total_messages / len(results) if results else 0
     sessions_with_feedback = sum(1 for r in results if r.user_feedback is not None)
 
-    all_user_lens = [r.avg_user_message_length for r in results if r.user_message_count > 0]
-    all_asst_lens = [r.avg_assistant_message_length for r in results if r.assistant_message_count > 0]
+    all_user_lens = [
+        r.avg_user_message_length for r in results if r.user_message_count > 0
+    ]
+    all_asst_lens = [
+        r.avg_assistant_message_length for r in results if r.assistant_message_count > 0
+    ]
 
     return FeedbackMetrics(
         collection_timestamp=datetime.now().isoformat(),
         total_sessions=len(results),
         total_messages=total_messages,
         avg_messages_per_session=avg_messages,
-        avg_user_msg_length=sum(all_user_lens) / len(all_user_lens) if all_user_lens else 0,
-        avg_assistant_msg_length=sum(all_asst_lens) / len(all_asst_lens) if all_asst_lens else 0,
+        avg_user_msg_length=sum(all_user_lens) / len(all_user_lens)
+        if all_user_lens
+        else 0,
+        avg_assistant_msg_length=sum(all_asst_lens) / len(all_asst_lens)
+        if all_asst_lens
+        else 0,
         sessions_with_feedback=sessions_with_feedback,
         results=results,
     )
@@ -142,7 +154,9 @@ def compute_metrics(results: list[SessionFeedback]) -> FeedbackMetrics:
 def main(
     since: Annotated[
         str | None,
-        typer.Option("--since", "-s", help="Only sessions after this date (YYYY-MM-DD)"),
+        typer.Option(
+            "--since", "-s", help="Only sessions after this date (YYYY-MM-DD)"
+        ),
     ] = None,
     all_time: Annotated[
         bool,
@@ -194,8 +208,11 @@ def check() -> None:
     if SESSIONS_PATH.exists():
         user_count = sum(1 for d in SESSIONS_PATH.iterdir() if d.is_dir())
         session_count = sum(
-            1 for user_dir in SESSIONS_PATH.iterdir() if user_dir.is_dir()
-            for s in user_dir.iterdir() if s.is_dir()
+            1
+            for user_dir in SESSIONS_PATH.iterdir()
+            if user_dir.is_dir()
+            for s in user_dir.iterdir()
+            if s.is_dir()
         )
         print(f"Users: {user_count}")
         print(f"Sessions: {session_count}")

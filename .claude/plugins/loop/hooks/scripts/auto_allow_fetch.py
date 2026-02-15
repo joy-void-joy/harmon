@@ -21,6 +21,9 @@ ALLOW_PATTERNS: list[str] = [
     # Project documentation
     r"https?://docs\.claude\.com/",
     r"https?://ai\.pydantic\.dev/",
+    r"https?://raw\.githubusercontent\.com/Rapptz/discord\.py/",
+    r"https?://discord\.com/developers/",
+    r"https?://github\.com/discord/discord-api-docs/",
 ]
 
 DENY_PATTERNS: list[tuple[str, str]] = [
