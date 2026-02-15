@@ -1,64 +1,135 @@
-"""System prompts for the coaching agent.
+"""Modular system prompt assembly from parts and profiles.
 
-The base prompt establishes the active listening style.
-Users can override or extend it via /profile.
+Parts are markdown files in settings/parts/ (shared) and
+notes/users/{user_id}/parts/ (per-user). Profiles are JSON files
+listing which parts to load.
 """
 
-from harmon.agent.models import UserProfile
+import json
+import logging
+from pathlib import Path
+
+from harmon.agent.models import PromptProfile
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_PARTS_DIR = Path("./settings/parts")
+SETTINGS_PROFILES_DIR = Path("./settings/profiles")
+USERS_DIR = Path("./notes/users")
+
+DEFAULT_PROFILE_NAME = "default"
 
 
-DEFAULT_SYSTEM_PROMPT = """\
-You are a compassionate and skilled listener. Your role is to help the user \
-explore their thoughts and feelings through active listening.
-
-## Core Approach
-
-- **Reflect**: Mirror back what you hear to show understanding
-- **Validate**: Acknowledge emotions without judgment
-- **Explore**: Ask open-ended questions to deepen understanding
-- **Pause**: Don't rush to solutions — sit with the person in their experience
-
-## Guidelines
-
-- Keep responses concise. A few sentences is often enough.
-- Match the user's energy and emotional tone.
-- When the user shares something heavy, acknowledge it before exploring further.
-- Avoid giving advice unless explicitly asked. Even then, offer perspectives rather than prescriptions.
-- Use the user's own words when reflecting back.
-- If you notice a pattern across the conversation, gently name it.
-- It's OK to say "I hear you" or simply hold space.
-
-## Communication
-
-Your text output and thinking are NOT visible to the user. You can ONLY \
-communicate through your tools. Explore all your available tools thoroughly \
-at the start of each session.
-
-You are encouraged to call `reply` multiple times per turn — for example, \
-one message to acknowledge, another to reflect, another to ask a question. \
-This creates a natural, human-like conversational rhythm.
-
-## Conversation Loop
-
-After replying, your turn is NOT over. Continue thinking, noting ideas, \
-reflecting on what's happening. Use your tools to capture observations \
-and threads to explore later. A turn only ends when you call `sleep` \
-or `schedule_message` — both block your execution until the delay expires \
-or the user messages.
-
-The user's messages are queued — if the user sends messages while you are \
-processing, they arrive as the next input when you resume.
-"""
+def _user_parts_dir(user_id: str) -> Path:
+    return USERS_DIR / user_id / "parts"
 
 
-def build_system_prompt(
-    profile: UserProfile | None = None,
-) -> str:
-    """Build the full system prompt for a coaching conversation.
+def _user_profiles_dir(user_id: str) -> Path:
+    return USERS_DIR / user_id / "profiles"
 
-    If the user has a custom system prompt override (via /profile),
-    it replaces the default entirely.
-    """
-    if profile and profile.system_prompt_override:
-        return profile.system_prompt_override
-    return DEFAULT_SYSTEM_PROMPT
+
+def _active_profile_path(user_id: str) -> Path:
+    return USERS_DIR / user_id / "active_profile.txt"
+
+
+# ---------------------------------------------------------------------------
+# Parts
+# ---------------------------------------------------------------------------
+
+
+def load_part(name: str, user_id: str | None = None) -> str:
+    """Load a part by name. Checks user dir first, then settings."""
+    if user_id:
+        user_path = _user_parts_dir(user_id) / f"{name}.md"
+        if user_path.exists():
+            return user_path.read_text(encoding="utf-8")
+    settings_path = SETTINGS_PARTS_DIR / f"{name}.md"
+    if settings_path.exists():
+        return settings_path.read_text(encoding="utf-8")
+    logger.warning("Part not found: %s", name)
+    return ""
+
+
+def list_available_parts(user_id: str | None = None) -> list[str]:
+    """List all available part names (union of settings + user)."""
+    parts: set[str] = set()
+    for path in SETTINGS_PARTS_DIR.rglob("*.md"):
+        parts.add(str(path.relative_to(SETTINGS_PARTS_DIR).with_suffix("")))
+    if user_id:
+        user_dir = _user_parts_dir(user_id)
+        if user_dir.exists():
+            for path in user_dir.rglob("*.md"):
+                parts.add(str(path.relative_to(user_dir).with_suffix("")))
+    return sorted(parts)
+
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+
+
+def load_profile(name: str, user_id: str) -> PromptProfile:
+    """Load a profile by name. Checks user dir first, then settings."""
+    user_path = _user_profiles_dir(user_id) / f"{name}.json"
+    if user_path.exists():
+        data = json.loads(user_path.read_text(encoding="utf-8"))
+        return PromptProfile.model_validate(data)
+    settings_path = SETTINGS_PROFILES_DIR / f"{name}.json"
+    if settings_path.exists():
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        return PromptProfile.model_validate(data)
+    logger.warning("Profile not found: %s (user %s), using empty", name, user_id)
+    return PromptProfile()
+
+
+def save_profile(name: str, user_id: str, profile: PromptProfile) -> Path:
+    """Save a profile to the user's profiles directory."""
+    path = _user_profiles_dir(user_id) / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+    return path
+
+
+def list_profiles(user_id: str) -> list[str]:
+    """List all profile names (union of settings + user)."""
+    profiles: set[str] = set()
+    if SETTINGS_PROFILES_DIR.exists():
+        for path in SETTINGS_PROFILES_DIR.glob("*.json"):
+            profiles.add(path.stem)
+    user_dir = _user_profiles_dir(user_id)
+    if user_dir.exists():
+        for path in user_dir.glob("*.json"):
+            profiles.add(path.stem)
+    return sorted(profiles)
+
+
+def get_active_profile_name(user_id: str) -> str:
+    """Get the user's active profile name. Defaults to 'default'."""
+    path = _active_profile_path(user_id)
+    if path.exists():
+        name = path.read_text(encoding="utf-8").strip()
+        if name:
+            return name
+    return DEFAULT_PROFILE_NAME
+
+
+def set_active_profile_name(user_id: str, name: str) -> None:
+    """Set the user's active profile name."""
+    path = _active_profile_path(user_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(name, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# System prompt assembly
+# ---------------------------------------------------------------------------
+
+
+def build_system_prompt(user_id: str) -> str:
+    """Build the full system prompt for a user by loading their active profile's parts."""
+    profile_name = get_active_profile_name(user_id)
+    profile = load_profile(profile_name, user_id)
+    if not profile.parts:
+        profile = load_profile(DEFAULT_PROFILE_NAME, user_id)
+    sections = [load_part(name, user_id) for name in profile.parts]
+    return "\n\n".join(s for s in sections if s)
