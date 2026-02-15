@@ -9,7 +9,9 @@ for the feedback loop.
 """
 
 import asyncio
+import json
 import logging
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -21,26 +23,33 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ContentBlock,
+    HookMatcher,
     ResultMessage,
     SystemMessage,
     UserMessage,
     create_sdk_mcp_server,
     tool,
 )
+from claude_agent_sdk.types import HookContext, SyncHookJSONOutput
 
 from harmon.agent.config import settings
 from harmon.agent.models import (
+    AttachmentInfo,
+    ContextInput,
+    DebounceInput,
     IdeasInput,
     Message,
     NotesInput,
+    ReadTraceInput,
     ReadTranscriptInput,
-    ReflectInput,
+    MetaInput,
+    RemindInput,
     ReplyInput,
     ScheduleMessageInput,
     SleepInput,
-    UserProfile,
 )
 from harmon.agent.prompts import build_system_prompt
+from harmon.agent.scheduler import Scheduler
 from harmon.lib.trace import TraceLogger, print_block
 
 logger = logging.getLogger(__name__)
@@ -49,29 +58,7 @@ TRACES_PATH = Path("./notes/traces")
 
 SendCallback = Callable[[str], Awaitable[None]]
 PersistCallback = Callable[[list[Message]], Awaitable[None]]
-
-REPLY_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "messages": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "message": {"type": "string", "description": "Message text"},
-                    "delay_seconds": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": "Wait before sending (0 = immediate)",
-                    },
-                },
-                "required": ["message"],
-            },
-        },
-    },
-    "required": ["messages"],
-}
+TypingCallback = Callable[[], Any]
 
 
 def _mcp_error(text: str) -> dict[str, Any]:
@@ -80,6 +67,34 @@ def _mcp_error(text: str) -> dict[str, Any]:
 
 def _mcp_ok(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}]}
+
+
+def _format_message(
+    msg: Message, now: datetime, display_name: str = ""
+) -> dict[str, Any]:
+    """Format a transcript message for tool results."""
+    item: dict[str, Any] = {"role": msg.role}
+    if msg.role == "user" and display_name:
+        item["name"] = display_name
+    item["content"] = msg.content
+    try:
+        msg_time = datetime.fromisoformat(msg.timestamp)
+        item["ago_seconds"] = int((now - msg_time).total_seconds())
+    except ValueError:
+        item["timestamp"] = msg.timestamp
+    if msg.typing_duration_seconds is not None:
+        item["typing_duration_seconds"] = msg.typing_duration_seconds
+    if msg.attachments:
+        item["attachments"] = [
+            {
+                "filename": a.filename,
+                "content_type": a.content_type,
+                "size": a.size,
+                "path": a.path,
+            }
+            for a in msg.attachments
+        ]
+    return item
 
 
 class AgentSession:
@@ -94,24 +109,32 @@ class AgentSession:
         *,
         user_id: str,
         session_id: str,
-        profile: UserProfile | None = None,
+        display_name: str = "",
         on_send: SendCallback,
         on_persist: PersistCallback | None = None,
+        on_typing: TypingCallback | None = None,
     ) -> None:
         self.user_id = user_id
         self.session_id = session_id
-        self.profile = profile
+        self.display_name = display_name
         self.on_send = on_send
         self.on_persist = on_persist
+        self.on_typing = on_typing
 
-        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._running = False
         self._task: asyncio.Task[None] | None = None
+
+        # Attachment temp directory (auto-cleaned on session end)
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="harmon_")
+        self.tmp_path = Path(self._tmp_dir.name)
 
         # Per-session state (tools read/write these)
         self.transcript: list[Message] = []
         self.notes: dict[str, str] = {}
         self.ideas: list[str] = []
+
+        # Pull-based message reading: tracks how far the agent has read
+        self._last_read_index: int = 0
 
         # Trace
         trace_path = (
@@ -125,12 +148,29 @@ class AgentSession:
             title=f"Session {session_id}",
         )
 
-        # Sleep / schedule state
-        self._sleep_event: asyncio.Event | None = None
-        self._scheduled_message: str | None = None
+        # User typing state (set by environment, cleared on message send).
+        # Discord fires on_typing every ~8-10s while user types;
+        # indicators expire after 10s with no refresh.
+        self._typing_start: datetime | None = None
+        self._last_typing_event: float | None = None
+        self._last_message_time: float | None = None
+        self._user_typing = False
 
-        # Pending delayed replies: (task, message_text)
-        self._pending_replies: list[tuple[asyncio.Task[None], str]] = []
+        # Persistent typing indicator (active from message arrival to first reply)
+        self._typing_task: asyncio.Task[None] | None = None
+
+        self._message_count: int = 0
+        self._replies_since_wake: int = 0
+        self._last_reply_time: float | None = None
+
+        # Scheduler owns all timing: debounce, scheduled messages, reminders, delayed
+        # replies, and wake/sleep. Shares references to transcript and ideas.
+        self.scheduler = Scheduler(
+            send=on_send,
+            ideas=self.ideas,
+            transcript=self.transcript,
+            stop_typing=self._stop_typing,
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -142,58 +182,88 @@ class AgentSession:
         *,
         user_id: str,
         session_id: str,
-        profile: UserProfile | None = None,
+        display_name: str = "",
         on_send: SendCallback,
         on_persist: PersistCallback | None = None,
+        on_typing: TypingCallback | None = None,
     ) -> "AgentSession":
         """Create and start a session."""
         session = cls(
             user_id=user_id,
             session_id=session_id,
-            profile=profile,
+            display_name=display_name,
             on_send=on_send,
             on_persist=on_persist,
+            on_typing=on_typing,
         )
         session._running = True
         session._task = asyncio.create_task(session._run())
         return session
 
-    async def send_message(self, content: str) -> None:
-        """Called when the user sends a Discord message."""
-        # Cancel pending delayed replies → save as ideas
-        for task, message in self._pending_replies:
-            if not task.done():
-                task.cancel()
-                self.ideas.append(message)
-        self._pending_replies.clear()
+    # Discord typing indicators expire after 10s without refresh.
+    _TYPING_STALE_SECONDS = 12
 
-        # Cancel scheduled message → save as idea
-        if self._scheduled_message:
-            self.ideas.append(self._scheduled_message)
-            content = (
-                "[System: Scheduled message cancelled, saved as idea: "
-                f'"{self._scheduled_message}"]\n\n{content}'
-            )
-            self._scheduled_message = None
+    @property
+    def user_typing(self) -> bool:
+        """Whether the user is actively typing (with staleness check)."""
+        if not self._user_typing or self._last_typing_event is None:
+            return False
+        elapsed = asyncio.get_running_loop().time() - self._last_typing_event
+        if elapsed > self._TYPING_STALE_SECONDS:
+            self._user_typing = False
+            return False
+        return True
 
-        # Wake from sleep / schedule_message
-        if self._sleep_event:
-            self._sleep_event.set()
+    def notify_typing(self) -> None:
+        """Called by the environment when the user starts typing."""
+        self._user_typing = True
+        self._last_typing_event = asyncio.get_running_loop().time()
+        if self._typing_start is None:
+            self._typing_start = datetime.now()
+        self.scheduler.extend_debounce()
+
+    async def send_message(
+        self,
+        content: str,
+        attachments: list[AttachmentInfo] | None = None,
+    ) -> None:
+        """Called when the user sends a Discord message.
+
+        Messages go to the transcript only — the agent reads them via
+        the ``context`` tool. Debounce controls wake timing but never
+        blocks message visibility.
+        """
+        name = self.display_name or self.user_id
+        print(f"👤 {name}: {content}")
+        self._user_typing = False
+        typing_start = self._typing_start
+        self._typing_start = None
+        self._last_message_time = asyncio.get_running_loop().time()
+        self._message_count += 1
+
+        # Cancel scheduled message + pending replies → ideas
+        self.scheduler.on_user_message()
+
+        # Compute typing duration
+        typing_dur: int | None = None
+        if typing_start:
+            typing_dur = int((datetime.now() - typing_start).total_seconds())
 
         self.transcript.append(
             Message(
                 role="user",
                 content=content,
                 timestamp=datetime.now().isoformat(),
+                attachments=attachments or [],
+                typing_duration_seconds=typing_dur,
             )
         )
 
-        self._queue.put_nowait(
-            {
-                "type": "user",
-                "message": {"role": "user", "content": content},
-            }
-        )
+        await self._ensure_typing()
+        if self.scheduler.debounce_active:
+            self.scheduler.extend_debounce()
+        else:
+            self.scheduler.wake("user_message")
 
     async def _persist(self) -> None:
         """Save transcript to disk via callback."""
@@ -201,29 +271,53 @@ class AgentSession:
             await self.on_persist(self.transcript)
 
     # ------------------------------------------------------------------
-    # Delayed reply support
+    # Typing indicator
     # ------------------------------------------------------------------
 
-    async def _delayed_send(self, message: str, delay: int) -> None:
-        """Send a message after a delay. Runs as a background task."""
-        await asyncio.sleep(delay)
-        await self.on_send(message)
-        self.transcript.append(
-            Message(
-                role="assistant",
-                content=message,
-                timestamp=datetime.now().isoformat(),
-            )
-        )
+    async def _ensure_typing(self) -> None:
+        """Start persistent typing indicator if not already active."""
+        if self._typing_task and not self._typing_task.done():
+            return
+        if not self.on_typing:
+            return
+        self._typing_task = asyncio.create_task(self._persist_typing())
+
+    async def _persist_typing(self) -> None:
+        """Hold typing indicator open until cancelled."""
+        if not self.on_typing:
+            return
+        try:
+            async with self.on_typing():
+                await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass
+
+    def _stop_typing(self) -> None:
+        """Cancel persistent typing indicator."""
+        if self._typing_task and not self._typing_task.done():
+            self._typing_task.cancel()
+            self._typing_task = None
 
     # ------------------------------------------------------------------
     # Agent loop
     # ------------------------------------------------------------------
 
     async def _message_generator(self):  # noqa: ANN204
-        while self._running:
-            msg = await self._queue.get()
-            yield msg
+        """Yield a single session-start turn, then block.
+
+        All subsequent interaction happens through tool calls:
+        sleep returns wake reasons, context reads messages.
+        """
+        name = self.display_name or self.user_id
+        yield {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": f"[Session started | user: {name}]",
+            },
+        }
+        # Block indefinitely — agent runs on tool calls from here
+        await asyncio.Event().wait()
 
     async def _run(self) -> None:
         tools = self._create_tools()
@@ -233,29 +327,131 @@ class AgentSession:
             tools=tools,
         )
 
+        async def read_guard(
+            input_data: Any,
+            _tool_use_id: str | None,
+            _context: HookContext,
+        ) -> SyncHookJSONOutput:
+            tool_input = input_data.get("tool_input", {})
+            file_path = tool_input.get("file_path", "")
+            tmp_prefix = str(self.tmp_path)
+            if not file_path.startswith(tmp_prefix):
+                return SyncHookJSONOutput(
+                    decision="block",
+                    reason=f"Read restricted to attachments directory: {tmp_prefix}",
+                )
+            return SyncHookJSONOutput()
+
+        async def reply_guard(
+            input_data: Any,
+            _tool_use_id: str | None,
+            _context: HookContext,
+        ) -> SyncHookJSONOutput:
+            if input_data.get("hook_event_name") != "Stop":
+                return SyncHookJSONOutput()
+            if input_data.get("stop_hook_active"):
+                return SyncHookJSONOutput()
+            return SyncHookJSONOutput(
+                decision="block",
+                reason="You cannot end your turn. Use sleep to pause between turns.",
+            )
+
+        async def pending_message_guard(
+            input_data: Any,
+            _tool_use_id: str | None,
+            _context: HookContext,
+        ) -> SyncHookJSONOutput:
+            """Block action tools when unread user messages exist."""
+            tool_input = input_data.get("tool_input", {})
+            if tool_input.get("force", False):
+                return SyncHookJSONOutput()
+            if tool_input.get("debounce_initial") is not None:
+                return SyncHookJSONOutput()
+            if self.scheduler.debounce_active:
+                return SyncHookJSONOutput()
+            if self.scheduler.wake_pending:
+                return SyncHookJSONOutput()
+
+            unread_count = sum(
+                1
+                for m in self.transcript[self._last_read_index :]
+                if m.role == "user"
+            )
+            if not unread_count:
+                return SyncHookJSONOutput()
+
+            return SyncHookJSONOutput(
+                decision="block",
+                reason=(
+                    f"Blocked — {unread_count} unread message(s). "
+                    "Call context first."
+                ),
+            )
+
+        async def meta_before_sleep(
+            input_data: Any,
+            _tool_use_id: str | None,
+            _context: HookContext,
+        ) -> SyncHookJSONOutput:
+            if not self.scheduler.meta_recorded:
+                return SyncHookJSONOutput(
+                    decision="block",
+                    reason=(
+                        "You must call meta before sleeping. "
+                        "Assess your process this turn."
+                    ),
+                )
+            return SyncHookJSONOutput()
+
         options = ClaudeAgentOptions(
             model=settings.model,
-            system_prompt=build_system_prompt(self.profile),
+            system_prompt=build_system_prompt(self.user_id),
             max_thinking_tokens=settings.max_thinking_tokens or (128_000 - 1),
             permission_mode="bypassPermissions",
             mcp_servers={"messages": server},
+            hooks={
+                "PreToolUse": [
+                    HookMatcher(matcher="Read", hooks=[read_guard]),
+                    HookMatcher(
+                        matcher="mcp__messages__sleep",
+                        hooks=[pending_message_guard, meta_before_sleep],
+                    ),
+                    HookMatcher(
+                        matcher="mcp__messages__schedule_message",
+                        hooks=[pending_message_guard],
+                    ),
+                    HookMatcher(
+                        matcher="mcp__messages__remind",
+                        hooks=[pending_message_guard],
+                    ),
+                ],
+                "Stop": [HookMatcher(hooks=[reply_guard])],
+            },
             allowed_tools=[
+                "Read",
                 "mcp__messages__reply",
-                "mcp__messages__schedule_message",
+                "mcp__messages__debounce",
                 "mcp__messages__sleep",
+                "mcp__messages__schedule_message",
+                "mcp__messages__remind",
                 "mcp__messages__notes",
                 "mcp__messages__ideas",
-                "mcp__messages__reflect",
+                "mcp__messages__meta",
                 "mcp__messages__read_transcript",
                 "mcp__messages__read_trace",
+                "mcp__messages__context",
             ],
+            extra_args={"no-session-persistence": None},
         )
 
         try:
-            async with ClaudeSDKClient(options=options) as client:
-                await client.query(self._message_generator())
+            client = ClaudeSDKClient(options=options)
+            await client.connect(self._message_generator())
+            try:
                 async for msg in client.receive_messages():
                     await self._handle_response(msg)
+            finally:
+                await client.disconnect()
         except asyncio.CancelledError:
             logger.info("Session %s cancelled", self.session_id)
         except Exception:
@@ -263,6 +459,7 @@ class AgentSession:
         finally:
             await self._persist()
             self.trace_logger.save()
+            self._tmp_dir.cleanup()
 
     async def _handle_response(self, msg: object) -> None:
         match msg:
@@ -284,20 +481,84 @@ class AgentSession:
                 logger.debug("System [%s]: %s", msg.subtype, msg.data)
 
     # ------------------------------------------------------------------
+    # Context builder (shared by sleep + context tools)
+    # ------------------------------------------------------------------
+
+    def _build_context(self, last_messages: int = 5) -> dict[str, Any]:
+        """Build context state and advance the read pointer."""
+        now = datetime.now()
+        loop = asyncio.get_running_loop()
+        name = self.display_name or self.user_id
+
+        result: dict[str, Any] = {
+            "time": now.strftime("%H:%M:%S"),
+            "total_messages": len(self.transcript),
+        }
+
+        # Typing state
+        result["user_typing"] = self.user_typing
+        if self.user_typing and self._typing_start:
+            result["user_typing_seconds"] = int(
+                (now - self._typing_start).total_seconds()
+            )
+        elif self._last_typing_event is not None:
+            result["last_typing_ago_seconds"] = int(
+                loop.time() - self._last_typing_event
+            )
+
+        # Timing
+        if self._last_message_time:
+            result["last_message_ago_seconds"] = int(
+                loop.time() - self._last_message_time
+            )
+        if self._last_reply_time:
+            result["your_last_reply_ago_seconds"] = int(
+                loop.time() - self._last_reply_time
+            )
+        result["replies_this_turn"] = self._replies_since_wake
+
+        # Messages: read history and unread as separate lists, no overlap
+        unread_start = self._last_read_index
+        history_start = max(0, unread_start - last_messages)
+        read_history = self.transcript[history_start:unread_start]
+        unread = self.transcript[unread_start:]
+        self._last_read_index = len(self.transcript)
+
+        fmt = lambda m: _format_message(m, now, name)
+        if read_history:
+            result["messages"] = [fmt(m) for m in read_history]
+        if unread:
+            result["unread_messages"] = [fmt(m) for m in unread]
+
+        if self.ideas:
+            result["ideas"] = list(self.ideas)
+
+        result.update(self.scheduler.get_state())
+        result["notes_keys"] = list(self.notes.keys())
+
+        return result
+
+    # ------------------------------------------------------------------
     # Tools
     # ------------------------------------------------------------------
 
     def _create_tools(self) -> list[Any]:
         session = self
 
+        # -- Communication tools -------------------------------------------
+
         @tool(
             "reply",
-            "Send messages to the user. This is the ONLY way to communicate — "
-            "your text output and thinking are not visible to them. "
-            "Messages with delay_seconds > 0 are sent in the background; "
-            "delayed messages are cancelled if the user sends a new message. "
-            "You can call reply multiple times per turn.",
-            REPLY_SCHEMA,
+            "Send a message to the user. Text output and thinking "
+            "don't reach them — this is the only way to communicate. "
+            "One message is the default. For a sequence of short "
+            "reactions you can batch with staggered delay_seconds "
+            "(e.g., 'oh' at 0s, 'tell me more' at 2s). "
+            "If it's one thought, send one message. "
+            "Delayed messages cancel if the user speaks first "
+            "(cancelled text becomes an idea). Sending also cancels "
+            "any pending scheduled_message.",
+            ReplyInput.model_json_schema(),
         )
         async def reply_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
@@ -305,10 +566,25 @@ class AgentSession:
             except ValidationError as e:
                 return _mcp_error(str(e))
 
+            # Block if there are unread user messages
+            unread_count = sum(
+                1
+                for m in session.transcript[session._last_read_index :]
+                if m.role == "user"
+            )
+            if unread_count:
+                return _mcp_error(
+                    f"Blocked — {unread_count} unread message(s). "
+                    "Call context first."
+                )
+
             sent = 0
             scheduled = 0
+            cumulative_delay = 0
             for item in inp.messages:
-                if item.delay_seconds == 0:
+                cumulative_delay += item.delay_seconds
+                if cumulative_delay == 0:
+                    session._stop_typing()
                     await session.on_send(item.message)
                     session.transcript.append(
                         Message(
@@ -319,11 +595,17 @@ class AgentSession:
                     )
                     sent += 1
                 else:
-                    task = asyncio.create_task(
-                        session._delayed_send(item.message, item.delay_seconds)
-                    )
-                    session._pending_replies.append((task, item.message))
+                    session.scheduler.add_reply(item.message, cumulative_delay)
                     scheduled += 1
+
+            # Track pacing
+            if sent:
+                session._replies_since_wake += sent
+                session._last_reply_time = asyncio.get_running_loop().time()
+
+            # Any outbound message cancels scheduled message
+            if sent or scheduled:
+                session.scheduler.on_agent_reply()
 
             if sent:
                 await session._persist()
@@ -333,46 +615,65 @@ class AgentSession:
                 parts.append(f"{sent} sent")
             if scheduled:
                 parts.append(f"{scheduled} scheduled")
+            if session.user_typing:
+                parts.append("user is typing")
             return _mcp_ok(", ".join(parts) + ".")
 
         @tool(
             "schedule_message",
-            "Send a message to the user after a delay. Blocks your execution "
-            "like sleep. If the user messages before the delay, the scheduled "
-            "message is cancelled and saved as an idea.",
-            {"delay_seconds": int, "message": str},
+            "Schedule a message that fires if the user stays quiet for "
+            "delay_seconds. Cancels (saved as idea) if the user speaks "
+            "first or you send a reply. Only one at a time — "
+            "calling again replaces the previous one. Does not generate "
+            "a new turn when it fires. Make it pull its weight: continue "
+            "a thread, surface a connection, push on something interesting.",
+            ScheduleMessageInput.model_json_schema(),
         )
         async def schedule_message_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
                 inp = ScheduleMessageInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
+            session.scheduler.start_scheduled_message(inp.message, inp.delay_seconds)
+            return _mcp_ok(f"Message scheduled in {inp.delay_seconds}s.")
 
-            session._scheduled_message = inp.message
-            event = asyncio.Event()
-            session._sleep_event = event
+        # -- Timing tools --------------------------------------------------
+
+        @tool(
+            "debounce",
+            "Suppress wake events until the user stops writing. "
+            "Two phases: waits up to initial_seconds for the first "
+            "message or typing event; once activity starts, holds wake "
+            "until quiet_seconds elapse with no new activity. "
+            "Messages still go to the transcript — context works "
+            "during debounce. Returns immediately. "
+            "Only one debounce at a time — calling again replaces "
+            "the previous one.",
+            DebounceInput.model_json_schema(),
+        )
+        async def debounce_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
-                await asyncio.wait_for(event.wait(), timeout=inp.delay_seconds)
-                return _mcp_ok("Cancelled: user sent a message.")
-            except asyncio.TimeoutError:
-                await session.on_send(inp.message)
-                session.transcript.append(
-                    Message(
-                        role="assistant",
-                        content=inp.message,
-                        timestamp=datetime.now().isoformat(),
-                    )
-                )
-                session._scheduled_message = None
-                return _mcp_ok(f"Sent after {inp.delay_seconds}s.")
-            finally:
-                session._sleep_event = None
+                inp = DebounceInput.model_validate(args)
+            except ValidationError as e:
+                return _mcp_error(str(e))
+            session.scheduler.start_debounce(inp.initial_seconds, inp.quiet_seconds)
+            return _mcp_ok(
+                f"Debounce active: {inp.initial_seconds}s initial, "
+                f"{inp.quiet_seconds}s quiet."
+            )
 
         @tool(
             "sleep",
-            "Pause your execution. Use this for reflection time or when waiting "
-            "for the right moment. Wakes up early if the user messages.",
-            {"seconds": int},
+            "Pause until timer expires or an event occurs (user message, "
+            "reminder). This is the ONLY blocking tool — all others return "
+            "immediately. You MUST call meta before sleeping. Returns wake "
+            "reason only — call context after waking to read messages. "
+            "No debounce by default — wakes immediately on user message. "
+            "Set debounce_initial/debounce_quiet to batch multi-message "
+            "streams (e.g., debounce_initial=8, debounce_quiet=8). "
+            "Blocked when unread messages "
+            "exist — use force=true or debounce_initial to bypass.",
+            SleepInput.model_json_schema(),
         )
         async def sleep_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
@@ -380,20 +681,43 @@ class AgentSession:
             except ValidationError as e:
                 return _mcp_error(str(e))
 
-            event = asyncio.Event()
-            session._sleep_event = event
+            if inp.debounce_initial is not None:
+                session.scheduler.start_debounce(
+                    inp.debounce_initial,
+                    inp.debounce_quiet or inp.debounce_initial,
+                )
+
+            session._stop_typing()
+            session._replies_since_wake = 0
+            result = await session.scheduler.sleep(inp.seconds)
+            result["time"] = datetime.now().strftime("%H:%M:%S")
+
+            return _mcp_ok(json.dumps(result, indent=2))
+
+        @tool(
+            "remind",
+            "Schedule a self-prompt that fires after delay_seconds. "
+            "When it fires, it wakes you from sleep with "
+            "fired_reminders in the result. Multiple reminders can "
+            "be active simultaneously. Use for things you want to "
+            "come back to — checking in, revisiting a topic, "
+            "following up on something the user mentioned.",
+            RemindInput.model_json_schema(),
+        )
+        async def remind_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
-                await asyncio.wait_for(event.wait(), timeout=inp.seconds)
-                return _mcp_ok("Woke up: user sent a message.")
-            except asyncio.TimeoutError:
-                return _mcp_ok(f"Slept for {inp.seconds}s.")
-            finally:
-                session._sleep_event = None
+                inp = RemindInput.model_validate(args)
+            except ValidationError as e:
+                return _mcp_error(str(e))
+            session.scheduler.add_reminder(inp.label, inp.delay_seconds)
+            return _mcp_ok(f"Reminder '{inp.label}' set for {inp.delay_seconds}s.")
+
+        # -- State tools ---------------------------------------------------
 
         @tool(
             "notes",
             "Read or write private session notes. Not visible to the user.",
-            {"action": str, "key": str, "content": str},
+            NotesInput.model_json_schema(),
         )
         async def notes_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
@@ -415,11 +739,15 @@ class AgentSession:
                     if session.notes.pop(inp.key, None) is None:
                         return _mcp_ok(f"No note '{inp.key}'.")
                     return _mcp_ok(f"Deleted '{inp.key}'.")
+            return _mcp_error(f"Unknown action: {inp.action}")
 
         @tool(
             "ideas",
-            "Manage threads and topics to explore later in the conversation.",
-            {"action": str, "content": str, "index": int},
+            "Capture threads worth exploring later — interesting angles, "
+            "questions to revisit, connections you notice. Cancelled replies "
+            "and scheduled messages automatically become ideas too. Use 'set' to "
+            "replace the entire list at once after reorganizing.",
+            IdeasInput.model_json_schema(),
         )
         async def ideas_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
@@ -443,29 +771,38 @@ class AgentSession:
                         )
                     removed = session.ideas.pop(inp.index)
                     return _mcp_ok(f"Removed: {removed}")
+                case "set":
+                    session.ideas.clear()
+                    session.ideas.extend(inp.ideas)
+                    return _mcp_ok(f"Ideas replaced ({len(session.ideas)} total).")
+            return _mcp_error(f"Unknown action: {inp.action}")
 
         @tool(
-            "reflect",
-            "Record a detailed reflection — what's happening in the conversation, "
-            "how things are evolving, what patterns you notice. Reflections are "
-            "private and part of the session trace.",
-            {"thought": str},
+            "meta",
+            "Record a process assessment for the improvement loop. "
+            "What worked this turn? What was friction? Are you missing "
+            "tools or information? What would you change about this "
+            "workflow? Also rate how you handled this turn — pacing, "
+            "timing, message quality. Be specific. Required before sleep.",
+            MetaInput.model_json_schema(),
         )
-        async def reflect_tool(args: dict[str, Any]) -> dict[str, Any]:
+        async def meta_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
-                inp = ReflectInput.model_validate(args)
+                inp = MetaInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
-            session.trace_logger.log_text(inp.thought, heading="Reflection")
+            session.trace_logger.log_text(inp.thought, heading="Meta")
+            session.scheduler.meta_recorded = True
             return _mcp_ok("Recorded.")
+
+        # -- Introspection tools -------------------------------------------
 
         @tool(
             "read_transcript",
-            "Read the conversation transcript (user messages and your replies only). "
-            "Use after_n/before_n to slice: after_n=-10 for last 10 messages, "
-            "after_n=5 for messages from index 5 onward, "
-            "after_n=10 before_n=50 for messages 10-50.",
-            {"after_n": int, "before_n": int},
+            "Read the conversation transcript (user messages and your "
+            "replies only). Use after_n/before_n to slice: after_n=-10 "
+            "for last 10, after_n=5 for index 5 onward.",
+            ReadTranscriptInput.model_json_schema(),
         )
         async def read_transcript_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
@@ -486,21 +823,56 @@ class AgentSession:
 
         @tool(
             "read_trace",
-            "Read the full session trace: thinking, text output, tool calls, "
-            "tool results, and reflections.",
-            {},
+            "Read the session trace: thinking, text output, tool calls, "
+            "results, meta assessments. Use after_n/before_n to slice by "
+            "entry index (same as read_transcript).",
+            ReadTraceInput.model_json_schema(),
         )
         async def read_trace_tool(args: dict[str, Any]) -> dict[str, Any]:
-            content = "\n".join(session.trace_logger.lines)
-            return _mcp_ok(content or "Empty trace.")
+            try:
+                inp = ReadTraceInput.model_validate(args)
+            except ValidationError as e:
+                return _mcp_error(str(e))
+
+            entries = session.trace_logger.read_entries(inp.after_n, inp.before_n)
+            if not entries:
+                return _mcp_ok("Empty trace.")
+            content = "\n".join(e.content for e in entries)
+            return _mcp_ok(content)
+
+        @tool(
+            "context",
+            "Get current state and read new messages. Returns two "
+            "separate lists: messages (read history) and "
+            "unread_messages (new since last call), with no overlap. "
+            "Each message has role, name (for user messages), content, "
+            "ago_seconds, and typing_duration_seconds. Also returns "
+            "total_messages, typing state (user_typing + "
+            "user_typing_seconds or last_typing_ago_seconds), and "
+            "timing (last_message_ago_seconds, "
+            "your_last_reply_ago_seconds). last_messages controls "
+            "history depth (default 5, 0 = unread only).",
+            ContextInput.model_json_schema(),
+        )
+        async def context_tool(args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                inp = ContextInput.model_validate(args)
+            except ValidationError as e:
+                return _mcp_error(str(e))
+
+            result = session._build_context(inp.last_messages)
+            return _mcp_ok(json.dumps(result, indent=2))
 
         return [
             reply_tool,
             schedule_message_tool,
+            debounce_tool,
             sleep_tool,
+            remind_tool,
             notes_tool,
             ideas_tool,
-            reflect_tool,
+            meta_tool,
             read_transcript_tool,
             read_trace_tool,
+            context_tool,
         ]
