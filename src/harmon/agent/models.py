@@ -12,6 +12,17 @@ from typing import Any, Literal, TypedDict
 from pydantic import BaseModel, Field
 
 
+class AttachmentInfo(BaseModel):
+    """Metadata for a saved attachment."""
+
+    filename: str
+    content_type: str | None = None
+    size: int
+    path: str = Field(description="Absolute path to saved file")
+    url: str = Field(default="", description="Original Discord CDN URL")
+    error: str | None = None
+
+
 class TokenUsage(TypedDict, total=False):
     """Token usage from Claude API responses."""
 
@@ -32,6 +43,10 @@ class Message(BaseModel):
     role: Literal["user", "assistant"] = Field(description="Who sent the message")
     content: str = Field(description="Message text")
     timestamp: str = Field(description="ISO 8601 timestamp")
+    attachments: list[AttachmentInfo] = Field(default_factory=list)
+    typing_duration_seconds: int | None = Field(
+        default=None, description="How long the user typed before sending"
+    )
 
 
 class Conversation(BaseModel):
@@ -44,15 +59,17 @@ class Conversation(BaseModel):
     updated_at: str = Field(description="When the last message was sent")
 
 
+class PromptProfile(BaseModel):
+    """A named prompt profile — a list of part names to compose the system prompt."""
+
+    parts: list[str] = Field(default_factory=list)
+
+
 class UserProfile(BaseModel):
-    """A Discord user's profile and preferences."""
+    """A Discord user's identity (not prompt config — see PromptProfile)."""
 
     user_id: str
     display_name: str = ""
-    system_prompt_override: str | None = Field(
-        default=None,
-        description="Custom system prompt set via /profile",
-    )
     created_at: str = Field(description="When the user first interacted with the bot")
 
 
@@ -99,7 +116,9 @@ class SessionResult(BaseModel):
 class ReplyMessageItem(BaseModel):
     message: str = Field(description="Message text")
     delay_seconds: int = Field(
-        default=0, ge=0, description="Wait before sending (0 = immediate)"
+        default=3,
+        ge=0,
+        description="Seconds to wait after the previous message (first waits from now)",
     )
 
 
@@ -107,13 +126,59 @@ class ReplyInput(BaseModel):
     messages: list[ReplyMessageItem]
 
 
-class ScheduleMessageInput(BaseModel):
-    delay_seconds: int = Field(ge=1, description="Seconds to wait before sending")
-    message: str = Field(description="The message to send after the delay")
+class DebounceInput(BaseModel):
+    initial_seconds: int = Field(
+        default=5,
+        ge=1,
+        description="Minimum wait from now before releasing (collects early messages)",
+    )
+    quiet_seconds: int = Field(
+        default=3,
+        ge=1,
+        description="After initial wait, release after this many seconds of no new messages or typing",
+    )
 
 
 class SleepInput(BaseModel):
-    seconds: int = Field(ge=1, description="Duration to pause")
+    seconds: int = Field(
+        ge=1,
+        description="Maximum seconds to sleep; wakes early on user message, reminder, or debounce release",
+    )
+    force: bool = Field(
+        default=False,
+        description="Sleep even if new messages are pending (bypasses the pending-message guard)",
+    )
+    debounce_initial: int | None = Field(
+        default=None,
+        ge=1,
+        description="Start a debounce window: wait up to this many seconds for first activity. Null = no debounce (wake immediately on message).",
+    )
+    debounce_quiet: int | None = Field(
+        default=None,
+        ge=1,
+        description="Quiet period after activity starts (defaults to debounce_initial if omitted). Null = no debounce.",
+    )
+
+
+class ScheduleMessageInput(BaseModel):
+    message: str = Field(description="Message to send if user stays quiet")
+    delay_seconds: int = Field(ge=1, description="Seconds of silence before sending")
+
+
+class RemindInput(BaseModel):
+    label: str = Field(
+        description="Reminder label (appears as [Reminder: label] when it fires)"
+    )
+    delay_seconds: int = Field(ge=1, description="Seconds until reminder fires")
+
+
+
+
+class ReadTraceInput(BaseModel):
+    after_n: int | None = Field(
+        default=None, description="Start index; negative = last N entries"
+    )
+    before_n: int | None = Field(default=None, description="End index (exclusive)")
 
 
 class NotesInput(BaseModel):
@@ -123,13 +188,26 @@ class NotesInput(BaseModel):
 
 
 class IdeasInput(BaseModel):
-    action: Literal["add", "list", "remove"]
+    action: Literal["add", "list", "remove", "set"]
     content: str = Field(default="", description="Idea text (for add)")
     index: int = Field(default=-1, description="Idea index (for remove)")
+    ideas: list[str] = Field(
+        default_factory=list,
+        description="Complete replacement list (for set)",
+    )
 
 
-class ReflectInput(BaseModel):
-    thought: str = Field(description="Detailed reflection on the conversation")
+class MetaInput(BaseModel):
+    thought: str = Field(description="Process assessment for the improvement loop")
+
+
+class ContextInput(BaseModel):
+    last_messages: int = Field(
+        default=5,
+        ge=0,
+        le=50,
+        description="Number of recent transcript messages to include (0 = unread only)",
+    )
 
 
 class ReadTranscriptInput(BaseModel):
