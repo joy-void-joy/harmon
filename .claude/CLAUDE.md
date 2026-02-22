@@ -10,12 +10,62 @@ This is a **self-improving agent template** built with the Claude Agent SDK. The
 
 Built with Python 3.13+ and the Claude Agent SDK. Uses `uv` as the package manager.
 
+### Naming Convention
+
+- **Claude** = the meta-agent (Claude Code) that modifies the codebase, runs commands, and manages the development workflow
+- **Harmon** = the SDK agent inside the code being built and improved — the agent that runs via the CLI and produces outputs
+
 ### Key Concepts
 
 - **Harmon Package** (`src/harmon/`): The package containing all code for the self-improving agent.
   - **Agent Subpackage** (`src/harmon/agent/`): The agent code that the feedback loop improves. Contains core orchestration, tools, subagents, and configuration.
   - **Environment Subpackage** (`src/harmon/environment/`): Domain-specific scaffolding (user interaction, game logic, etc.). Evolves with application requirements, but not via the feedback loop.
 - **Three-Level Meta Analysis**: Object (agent behavior), Meta (agent self-tracking), Meta-Meta (feedback loop process).
+
+### The Bitter Lesson
+
+The single most important principle for improving this agent: **give it more tools and capabilities, not more rules.**
+
+| Do This | Not This |
+|---------|----------|
+| Add tools that provide data | Add prompt rules that constrain behavior |
+| Apply general principles | Apply specific pattern patches |
+| Communicate principles and the *why* | Prescribe rigid mechanical procedures |
+| Provide state/context via tools | Use f-string prompt engineering |
+| Set `model=opus 4.6`, `max_thinking_tokens=128_000-1` | Compensate for weak reasoning with complex prompts |
+| See what went wrong from first principles | Make small edits to patch one mistake |
+| Create subagents for specialized work | Build complex pipelines in main agent |
+
+**Tools are the primary scaffold.** When the agent struggles, the answer is almost always a missing tool — not a missing prompt paragraph. A tool that returns the right data at the right time is worth more than any amount of prompt engineering.
+
+**The test:** Does this change add a capability, or just a rule? Would it still help if the domain changed completely? If not, it's over-fitted.
+
+### Tool Design Philosophy
+
+Tools are the interface between the agent and its environment. They outlast any particular prompt revision, and they compose — each new tool multiplies the agent's options rather than constraining them.
+
+**Prompts rot; tools don't.** Tool names and sets change as the agent evolves. If the prompt lists them, every addition or rename means updating two places that can drift apart. Letting the agent discover tools through their descriptions keeps the prompt focused on *what to do* and *how to reason* — things that stay stable.
+
+**The tool description is the contract.** It's the only documentation the agent sees for a tool. When the agent misuses a tool or ignores one it should use, the description is usually the problem. A good description answers:
+
+1. **What** — What does this tool do? (concrete behavior, not vague summary)
+2. **When** — When should the agent reach for this tool? (triggers, conditions)
+3. **Why** — Why does this tool exist? (what problem it solves, what gap it fills)
+
+### Persistent Agent Pattern
+
+For agents that exist over time — maintaining conversations, monitoring systems, playing games, running autonomous workflows — the architecture inverts: the agent is a **persistent presence** that controls its own attention, not a processor steered by an event queue.
+
+| Do This | Not This |
+|---------|----------|
+| Agent sleeps when it chooses, wakes on events | Event queue drives agent responses |
+| All timing is tools (sleep, debounce, remind, schedule) | Hardcode delays or polling in orchestration |
+| Stop hook prevents turn from ending — only sleep yields | Request-response per event |
+| Pull-based state reading (agent calls `context` when ready) | Push state changes as SDK user turns |
+| Agent parks thoughts (ideas, reminders) for later | Drop context between interactions |
+| Expose environment state as tool-readable data | Hide activity from the agent |
+
+**Library support:** `src/harmon/lib/realtime.py` provides the `Scheduler` class (sleep/wake, debounce, scheduled actions, reminders, delayed actions) and hook factories (`create_stop_guard`, `create_pending_event_guard`). See the example tools in `src/harmon/agent/tools/realtime.py`.
 
 ---
 
@@ -29,19 +79,20 @@ Built with Python 3.13+ and the Claude Agent SDK. Uses `uv` as the package manag
 - **src/harmon/agent/models.py**: Output models
 - **src/harmon/agent/subagents.py**: Subagent definitions
 - **src/harmon/agent/tool_policy.py**: Conditional tool availability
-- **src/harmon/agent/tools/example.py**: Example MCP tools
+- **src/harmon/agent/tools/**: MCP tools
 
 **Library (reusable abstractions):**
 - **src/harmon/lib/hooks.py**: Hook utilities and composition
 - **src/harmon/lib/trace.py**: Trace logging, output formatting, color-coded console display
 - **src/harmon/lib/metrics.py**: Tool call tracking
+- **src/harmon/lib/realtime.py**: Scheduler for persistent agents (sleep/wake, debounce, reminders)
 - **src/harmon/lib/scoring.py**: CSV result tracking and score generation
 
 **Top-level:**
 - **src/harmon/version.py**: Agent version tracking (bump on behavior changes)
 
 **Environment:**
-- **src/harmon/environment/cli/__main__.py**: Typer CLI with `run` and `loop` (batch + auto-commit) commands
+- **src/harmon/environment/discord/**: Discord bot environment
 
 ## Commands
 
@@ -60,19 +111,9 @@ uv run pyright
 # Run tests
 uv run pytest
 
-# Run a single agent session
-uv run python -m loop.environment.cli run "your task here"
-uv run python -m loop.environment.cli run --session-id my-session "task"
-
-# Run multiple sessions with auto-commit
-uv run python -m loop.environment.cli loop "task1" "task2" "task3"
-uv run python -m loop.environment.cli loop --no-commit "task1" "task2"
-
 # Commit uncommitted session results
-uv run python .claude/plugins/loop/scripts/commit_results.py
-uv run python .claude/plugins/loop/scripts/commit_results.py --dry-run
-
-uv run python -m loop.environment.cli --help
+uv run lup-devtools git commit-results
+uv run lup-devtools git commit-results --dry-run
 ```
 
 ## Testing
@@ -100,29 +141,29 @@ uv run pytest -k "test_name"
 
 **Do not hypothesize -- trace.** When debugging errors, find the actual logs and read the exact exception. Do not list "likely causes" or suggest the user check things. Open the log files yourself, grep for the error, read the traceback, and report what actually happened. If the logs don't contain enough information, say exactly what logging to add and where, so the error is captured next time.
 
-Use `/loop:debug <error message>` to trace an error through the logs automatically.
+Use `/lup:debug <error message>` to trace an error through the logs automatically.
 
-## Feedback Loop Scripts
+## Feedback Loop
 
 ```bash
 # Collect feedback from sessions
-uv run python .claude/plugins/loop/scripts/feedback_collect.py --all-time
+uv run lup-devtools feedback collect --all-time
 
 # Analyze traces
-uv run python .claude/plugins/loop/scripts/trace_analysis.py list
-uv run python .claude/plugins/loop/scripts/trace_analysis.py show <session_id>
+uv run lup-devtools trace list
+uv run lup-devtools trace show <session_id>
 
 # Aggregate metrics
-uv run python .claude/plugins/loop/scripts/aggregate_metrics.py summary
+uv run lup-devtools metrics summary
 ```
 
 ---
 
 # Customization Guide
 
-### Step 1: Run /loop:init
+### Step 1: Run /lup:init
 
-The `/loop:init` command walks you through customizing the template for your domain. It asks about:
+The `/lup:init` command walks you through customizing the template for your domain. It asks about:
 - What your agent does
 - How outcomes/ground truth are measured
 - What metrics matter
@@ -160,9 +201,17 @@ Edit `src/harmon/version.py`:
 - Set initial `AGENT_VERSION`
 - Bump on behavior changes (prompts, tools, subagents)
 
-### Step 5: Update Feedback Collection
+### Step 7: Enable Persistent Agent Mode (Optional)
 
-Edit `.claude/plugins/loop/scripts/feedback_collect.py`:
+For agents that exist over time (conversations, monitoring, games), use the persistent agent pattern:
+- Wire `Scheduler` from `lib/realtime.py` into your session
+- Add Stop hook to prevent turn ending (`create_stop_guard`)
+- Implement sleep/context/reply tools from `agent/tools/realtime.py`
+- Replace the request-response `run_agent()` in `core.py` with a sleep/wake loop
+
+### Step 8: Update Feedback Collection
+
+Edit `src/harmon/devtools/feedback.py`:
 - Implement `load_outcomes()` for your domain
 - Customize `compute_metrics()` for your metrics
 - Add domain-specific summary output
@@ -197,9 +246,9 @@ This project uses **git worktrees** (not regular branches) to develop multiple f
    ```
 2. **Commit regularly and atomically** -- Each commit should represent a single logical change. Don't bundle unrelated changes together.
 3. Push the branch when the feature is complete (or periodically for backup)
-4. **`/loop:rebase`** -- Creates a clean rebase branch with atomic commits and opens a PR.
-5. **Review the PR** -- If changes are needed, fix them on the feature branch and re-run `/loop:rebase` (it force-pushes over the existing rebase branch, updating the PR).
-6. **`/loop:close`** -- Once the PR is approved, merges it and cleans up both branches (rebase + original) and remote refs.
+4. **`/lup:rebase`** -- Pushes the branch, opens a PR, then cleans up the commit history with `git reset --soft main` and force-pushes.
+5. **Review the PR** -- If changes are needed, fix them on the feature branch and re-run `/lup:rebase` (it rebuilds the history and force-pushes, updating the PR).
+6. **`/lup:close`** -- Once the PR is approved, merges it and cleans up the branch.
 
 ### Commit Guidelines
 
@@ -234,7 +283,7 @@ meta(claude): update commit message guidelines
 data(outputs): add session batch results
 ```
 
-**Note:** The `worktrees/` directory is gitignored.
+**Note:** The `worktrees/` and `refs/` directories are gitignored. `refs/` contains symlinks to downstream projects, auto-created by `sync setup` and `sync ensure_local`.
 
 ## Editing Style
 
@@ -248,15 +297,17 @@ data(outputs): add session batch results
 
 ```
 src/
-└── loop/
+└── harmon/
     ├── version.py              # Agent version tracking (bump on behavior changes)
     ├── lib/                    # Reusable abstractions (rarely modified)
+    │   ├── attachments.py      # Attachment handling
     │   ├── cache.py            # TTL caching for API responses
     │   ├── history.py          # Session storage/retrieval
     │   ├── hooks.py            # Claude Agent SDK hook utilities
     │   ├── metrics.py          # Tool call tracking (@tracked decorator)
     │   ├── mcp.py              # MCP server creation utilities
     │   ├── notes.py            # RO/RW directory structure
+    │   ├── realtime.py         # Scheduler for persistent agents (sleep/wake, debounce)
     │   ├── responses.py        # MCP response formatting
     │   ├── retry.py            # Retry decorator with backoff
     │   ├── scoring.py          # CSV result tracking and score generation
@@ -266,13 +317,28 @@ src/
     │   ├── config.py           # Settings via pydantic-settings
     │   ├── models.py           # Output models (customize for your domain)
     │   ├── prompts.py          # System prompt templates
+    │   ├── scheduler.py        # Agent scheduler
     │   ├── subagents.py        # Subagent definitions
     │   ├── tool_policy.py      # Conditional tool availability
     │   └── tools/
-    │       └── example.py      # Example MCP tools (customize)
-    └── environment/            # Domain scaffolding (user interaction, game logic)
-        └── cli/
-            └── __main__.py     # Typer CLI (run + loop with auto-commit)
+    │       ├── example.py      # Example MCP tools (customize)
+    │       └── realtime.py     # Real-time tools template (sleep, context, reply)
+    ├── devtools/               # Development CLI (lup-devtools entry point)
+    │   ├── main.py             # Root Typer app composing sub-apps
+    │   ├── api.py              # API inspection and module info
+    │   ├── dev.py              # Worktree management
+    │   ├── git.py              # Session commit operations
+    │   ├── sync.py             # Upstream sync tracking
+    │   ├── usage.py            # Claude Code usage display
+    │   ├── feedback.py         # Feedback collection
+    │   ├── trace.py            # Trace analysis
+    │   └── metrics.py          # Aggregate metrics
+    └── environment/            # Domain scaffolding
+        └── discord/            # Discord bot environment
+            ├── __main__.py     # Entry point
+            ├── bot.py          # Bot setup
+            ├── storage.py      # Storage layer
+            └── cogs/           # Discord cogs
 ```
 
 ## Code Style & Dependencies
@@ -293,6 +359,17 @@ src/
 - Never manually parse Claude/agent output -- use structured outputs via Pydantic
 - **Never use `# type: ignore`** -- Ask the user how to properly fix type errors
 - **Use Pydantic BaseModel instead of dataclasses**
+- **Use `match`/`case` instead of `if`/`elif` chains** for dispatching on values or ranges
+
+### Tool Input Schemas
+
+Define tool inputs as BaseModel classes with `Field(description=...)`. This gives you validation, type-safe access, defaults, and rich JSON Schema generation in one place.
+
+| Do This | Not This |
+|---------|----------|
+| `class SearchInput(BaseModel): query: str = Field(description="...")` | `{"query": str, "limit": int}` |
+| `SearchInput.model_json_schema()` for `@tool` schema | Hand-written dict schemas |
+| `SearchInput.model_validate(args)` then `params.query` | `args.get("query", "")` |
 
 ### No Regex/String Parsing for Structured Data
 
@@ -395,60 +472,85 @@ The `pyright-lsp` plugin is enabled and provides code intelligence tools. **Use 
 
 # Tooling
 
-## Helper Scripts
+## lup-devtools
 
-The `.claude/plugins/loop/scripts/` directory contains reusable scripts. **Always use these scripts instead of ad-hoc commands.** Never use `uv run python -c "..."` or bare `python`/`python3` -- these are denied by the Bash permission hook.
+All development tooling lives in `src/harmon/devtools/` and is exposed as the `lup-devtools` CLI entry point. **Always use `lup-devtools` instead of ad-hoc commands.** Never use `uv run python -c "..."` or bare `python`/`python3` -- these are denied by the Bash permission hook.
 
-If you find yourself running the same command repeatedly, **create a script** in `.claude/plugins/loop/scripts/` and document it here.
+If you find yourself running the same command repeatedly, **add a command** to `src/harmon/devtools/` and document it here. Use `tmp/*.py` for one-off scripts.
 
 **Write scripts in Python using [typer](https://typer.tiangolo.com/)** for CLI interfaces. Use **[sh](https://sh.readthedocs.io/)** for shell commands instead of `subprocess`.
 
-### inspect_api.py
+### Command tree
 
-Explore package APIs -- never use `python -c "import ..."` or ad-hoc REPL commands.
-
-```bash
-uv run python .claude/plugins/loop/scripts/inspect_api.py <module.Class>
-uv run python .claude/plugins/loop/scripts/inspect_api.py <module.Class.method>
-uv run python .claude/plugins/loop/scripts/inspect_api.py <module.Class> --help-full
+```
+lup-devtools
+├── api                     # API inspection and module info
+│   ├── inspect <path>      # Explore Python module/class/method APIs
+│   ├── module-path <mod>   # Show file path for a module
+│   ├── module-source <mod> # Show source code for a module
+│   ├── module-tree <mod>   # Show file tree for a package
+│   └── module-info <mod>   # Show detailed info about a module
+├── dev                     # Development tools
+│   └── worktree <name>     # Create git worktree with plugin refresh
+├── git                     # Git operations for sessions
+│   └── commit-results      # Commit uncommitted session results
+├── sync                    # Upstream sync tracking (/lup:update)
+│   ├── list                # Show tracked projects and sync status
+│   ├── log <project>       # Show commits since last sync
+│   ├── diff <project> <sha># Show full diff for a commit
+│   ├── mark-synced <proj>  # Mark project as synced at HEAD
+│   └── setup <name> <path> # Set local path for a project
+├── usage                   # Claude Code live usage display
+├── feedback                # Feedback collection
+│   ├── collect             # Collect feedback metrics from sessions
+│   └── check               # Check available feedback data
+├── trace                   # Trace analysis
+│   ├── list                # List available traces
+│   ├── show <id>           # Show trace for a session
+│   ├── search <pattern>    # Search traces for a regex pattern
+│   ├── errors              # Show sessions with errors
+│   └── capabilities        # Extract capability requests
+└── metrics                 # Aggregate metrics
+    ├── summary             # Show aggregate summary
+    ├── tools               # Show tool usage aggregates
+    ├── errors              # Show sessions with high error rates
+    ├── trends              # Show metric trends over time
+    └── history             # Show previous feedback collection runs
 ```
 
-### module_info.py
-
-Get paths and source code for installed Python modules.
+### Examples
 
 ```bash
-uv run python .claude/plugins/loop/scripts/module_info.py path <module>
-uv run python .claude/plugins/loop/scripts/module_info.py source <module> [--lines N]
-```
+# Explore a Python API
+uv run lup-devtools api inspect claude_agent_sdk.Agent
 
-### new_worktree.py
+# Create a worktree
+uv run lup-devtools dev worktree my-feature
 
-Create a new git worktree with setup.
+# Commit session results
+uv run lup-devtools git commit-results --dry-run
 
-```bash
-uv run python .claude/plugins/loop/scripts/new_worktree.py <name> [--no-sync] [--no-copy-data]
-```
+# Check upstream sync status
+uv run lup-devtools sync list
 
-Creates worktree, copies `.env.local` and data directories, runs `uv sync`.
+# Show usage
+uv run lup-devtools usage
+uv run lup-devtools usage --watch
 
-### commit_results.py
-
-Commit uncommitted session results (one commit per session).
-
-```bash
-uv run python .claude/plugins/loop/scripts/commit_results.py
-uv run python .claude/plugins/loop/scripts/commit_results.py --dry-run
+# Feedback loop
+uv run lup-devtools feedback collect --all-time
+uv run lup-devtools trace list
+uv run lup-devtools metrics summary
 ```
 
 ## Permission Hooks
 
-Permissions are managed by **PreToolUse hook scripts** in `.claude/plugins/loop/hooks/scripts/` rather than glob patterns in `settings.json`. Each hook uses regex patterns for precise control.
+Permissions are managed by **PreToolUse hook scripts** in `.claude/plugins/lup/hooks/scripts/` rather than glob patterns in `settings.json`. Each hook uses regex patterns for precise control.
 
 | Hook | Tool | Config |
 |---|---|---|
 | `auto_allow_fetch.py` | WebFetch | `ALLOW_PATTERNS` (regex), `DENY_PATTERNS` (regex + reason) |
-| `auto_allow_bash.py` | Bash | `ALLOW_PATTERNS` (regex), `DENY_PATTERNS` (regex + reason) |
+| `auto_allow_bash.py` | Bash | `RULES` list of `Allow`/`Deny` (last-match-wins, like .gitignore) |
 | `auto_allow_edits.py` | Edit | Trivial-line counting, protected file list |
 | `pre_push_check.py` | Bash (git push) | Runs pyright, ruff, pytest before push |
 | `check_plan_md.py` | Bash (git push) | Warns if PLAN.md missing on feature branches |
@@ -532,16 +634,9 @@ When the user provides documentation links, incorporate that knowledge into CLAU
 
 # Self-Improvement Loop
 
-### The Bitter Lesson
+See [The Bitter Lesson](#the-bitter-lesson) and [Tool Design Philosophy](#tool-design-philosophy) above — these are the governing principles for all agent improvements.
 
-When improving the agent, prefer:
-
-| Do This | Not This |
-|---------|----------|
-| Add tools that provide data | Add prompt rules that constrain behavior |
-| Apply general principles | Apply specific pattern patches |
-| Provide state/context via tools | Use f-string prompt engineering |
-| Create subagents for specialized work | Build complex pipelines in main agent |
+**When analyzing failures:** Ask "what general principle would have prevented this?" not "what specific rule would catch this case?" If the agent made one bad decision, the fix is almost never a prompt line about that specific decision. Instead: does the agent have enough context? Does it have the right tools? Is the model strong enough?
 
 ### Three Levels of Analysis
 
@@ -551,7 +646,7 @@ When improving the agent, prefer:
 
 ### Running the Feedback Loop
 
-1. **Collect feedback**: `uv run python .claude/plugins/loop/scripts/feedback_collect.py`
+1. **Collect feedback**: `uv run lup-devtools feedback collect`
 2. **Read traces deeply**: Don't skip to aggregates. Read 5-10 sessions in detail.
 3. **Extract patterns**: Tool failures, capability requests, reasoning quality
 4. **Implement changes**: Fix tools -> Build requested capabilities -> Simplify prompts
@@ -573,8 +668,7 @@ When improving the agent, prefer:
 The `.env` file contains the template configuration. Create `.env.local` for your secrets (gitignored):
 
 ```bash
-# .env.local - your secrets
-ANTHROPIC_API_KEY=your-key
+# .env.local - your secrets (ANTHROPIC_API_KEY is read directly by the SDK from env)
 
 # Optional overrides
 # AGENT_MODEL=claude-sonnet-4-20250514
@@ -592,10 +686,15 @@ Configuration is loaded via pydantic-settings. See `src/harmon/agent/config.py` 
 # Anti-Patterns to Avoid
 
 - Adding numeric patches ("subtract 10% from estimates")
+- Prompting Harmon with rigid mechanical procedures instead of guidelines and rationale
+- Adding absolute thresholds ("if X happens N times, do Y")
 - Adding rules the agent can't act on (no access to required data)
+- Making small edits to patch one mistake instead of finding the general cause
+- Listing tools by name in the system prompt (creates two sources of truth that drift apart)
+- Writing terse tool descriptions (the agent can't use a tool well if it doesn't know when or why)
 - Skipping trace analysis to jump to aggregate statistics
 - Over-engineering initial implementations
-- Making changes in `loop.environment` when `loop.agent` is the right place
+- Making changes in `harmon.environment` when `harmon.agent` is the right place
 
 ### Questions to Ask
 
@@ -603,4 +702,5 @@ When proposing changes:
 1. Does this add a capability or just a rule?
 2. Would this help if the domain changed completely?
 3. Are we changing the right level (object/meta/meta-meta)?
-4. What data would we need to validate this change worked?
+4. What general principle would have prevented this failure?
+5. What data would we need to validate this change worked?
