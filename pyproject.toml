@@ -19,6 +19,7 @@ dependencies = [
 
 [project.scripts]
 harmon = "harmon.environment.discord.__main__:main"
+lup-devtools = "harmon.devtools.main:app"
 
 [dependency-groups]
 dev = [
