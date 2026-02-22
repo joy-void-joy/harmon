@@ -1,7 +1,12 @@
 {
+  "fileSuggestion": {
+    "type": "command",
+    "command": ".claude/plugins/lup/scripts/file_suggest.sh"
+  },
   "permissions": {
     "allow": [
-      "WebSearch"
+      "WebSearch",
+      "Read(./.claude/settings.json.local*)"
     ],
     "deny": [
       "Read(./**/*.local*)"
@@ -11,7 +16,7 @@
     ]
   },
   "enabledPlugins": {
-    "loop@local": true,
+    "lup@local": true,
     "github@claude-plugins-official": true,
     "pyright-lsp@claude-plugins-official": true,
     "agent-sdk-dev@claude-plugins-official": true,

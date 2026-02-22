@@ -5,9 +5,9 @@
   },
   "plugins": [
     {
-      "name": "loop",
+      "name": "lup",
       "description": "Self-improvement loop scaffold: feedback collection, trace analysis, and meta-level reflection for any agent domain",
-      "source": "./.claude/plugins/loop"
+      "source": "./.claude/plugins/lup"
     }
   ]
 }
