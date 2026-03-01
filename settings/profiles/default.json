@@ -1,6 +1,5 @@
 {
   "parts": [
-    "base/engagement",
-    "skill/reading"
+    "base/engagement"
   ]
 }
