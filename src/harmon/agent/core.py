@@ -26,6 +26,8 @@ from claude_agent_sdk import (
     HookMatcher,
     ResultMessage,
     SystemMessage,
+    TextBlock,
+    ThinkingBlock,
     UserMessage,
     create_sdk_mcp_server,
     tool,
@@ -156,8 +158,8 @@ class AgentSession:
         self._last_message_time: float | None = None
         self._user_typing = False
 
-        # Persistent typing indicator (active from message arrival to first reply)
-        self._typing_task: asyncio.Task[None] | None = None
+        # Typing indicator: shown during thinking and around message sends
+        self._thinking_typing_ctx: Any = None
 
         self._message_count: int = 0
         self._replies_since_wake: int = 0
@@ -165,11 +167,14 @@ class AgentSession:
 
         # Scheduler owns all timing: debounce, scheduled messages, reminders, delayed
         # replies, and wake/sleep. Shares references to transcript and ideas.
+        def advance_read() -> None:
+            self._last_read_index = len(self.transcript)
+
         self.scheduler = Scheduler(
-            send=on_send,
+            send=self._send_with_typing,
             ideas=self.ideas,
             transcript=self.transcript,
-            stop_typing=self._stop_typing,
+            advance_read=advance_read,
         )
 
     # ------------------------------------------------------------------
@@ -259,7 +264,6 @@ class AgentSession:
             )
         )
 
-        await self._ensure_typing()
         if self.scheduler.debounce_active:
             self.scheduler.extend_debounce()
         else:
@@ -275,28 +279,30 @@ class AgentSession:
     # ------------------------------------------------------------------
 
     async def _ensure_typing(self) -> None:
-        """Start persistent typing indicator if not already active."""
-        if self._typing_task and not self._typing_task.done():
+        """Start typing indicator if not already showing."""
+        if self._thinking_typing_ctx is not None or self.on_typing is None:
             return
-        if not self.on_typing:
-            return
-        self._typing_task = asyncio.create_task(self._persist_typing())
+        self._thinking_typing_ctx = self.on_typing()
+        await self._thinking_typing_ctx.__aenter__()
 
-    async def _persist_typing(self) -> None:
-        """Hold typing indicator open until cancelled."""
-        if not self.on_typing:
+    async def _cancel_typing(self) -> None:
+        """Stop typing indicator."""
+        if self._thinking_typing_ctx is None:
             return
         try:
-            async with self.on_typing():
-                await asyncio.Event().wait()
-        except asyncio.CancelledError:
+            await self._thinking_typing_ctx.__aexit__(None, None, None)
+        except Exception:
             pass
+        self._thinking_typing_ctx = None
 
-    def _stop_typing(self) -> None:
-        """Cancel persistent typing indicator."""
-        if self._typing_task and not self._typing_task.done():
-            self._typing_task.cancel()
-            self._typing_task = None
+    async def _send_with_typing(self, content: str) -> None:
+        """Send a message, briefly showing typing indicator first."""
+        await self._cancel_typing()
+        if self.on_typing:
+            async with self.on_typing():
+                await self.on_send(content)
+        else:
+            await self.on_send(content)
 
     # ------------------------------------------------------------------
     # Agent loop
@@ -466,6 +472,8 @@ class AgentSession:
             case AssistantMessage():
                 for block in msg.content:
                     block_: ContentBlock = block  # type: ignore[assignment]
+                    if isinstance(block_, (ThinkingBlock, TextBlock)):
+                        await self._ensure_typing()
                     print_block(block_)
                     self.trace_logger.log_block(block_)
             case UserMessage():
@@ -523,6 +531,12 @@ class AgentSession:
         read_history = self.transcript[history_start:unread_start]
         unread = self.transcript[unread_start:]
         self._last_read_index = len(self.transcript)
+
+        # Clear wake if we just read the user messages that caused it —
+        # prevents sleep from returning immediately on a stale wake event.
+        has_unread_user = any(m.role == "user" for m in unread)
+        if has_unread_user and not self.scheduler.debounce_active:
+            self.scheduler.consume_wake()
 
         fmt = lambda m: _format_message(m, now, name)
         if read_history:
@@ -584,8 +598,7 @@ class AgentSession:
             for item in inp.messages:
                 cumulative_delay += item.delay_seconds
                 if cumulative_delay == 0:
-                    session._stop_typing()
-                    await session.on_send(item.message)
+                    await session._send_with_typing(item.message)
                     session.transcript.append(
                         Message(
                             role="assistant",
@@ -670,7 +683,7 @@ class AgentSession:
             "reason only — call context after waking to read messages. "
             "No debounce by default — wakes immediately on user message. "
             "Set debounce_initial/debounce_quiet to batch multi-message "
-            "streams (e.g., debounce_initial=8, debounce_quiet=8). "
+            "streams. "
             "Blocked when unread messages "
             "exist — use force=true or debounce_initial to bypass.",
             SleepInput.model_json_schema(),
@@ -687,7 +700,7 @@ class AgentSession:
                     inp.debounce_quiet or inp.debounce_initial,
                 )
 
-            session._stop_typing()
+            await session._cancel_typing()
             session._replies_since_wake = 0
             result = await session.scheduler.sleep(inp.seconds)
             result["time"] = datetime.now().strftime("%H:%M:%S")
@@ -780,10 +793,9 @@ class AgentSession:
         @tool(
             "meta",
             "Record a process assessment for the improvement loop. "
-            "What worked this turn? What was friction? Are you missing "
-            "tools or information? What would you change about this "
-            "workflow? Also rate how you handled this turn — pacing, "
-            "timing, message quality. Be specific. Required before sleep.",
+            "What's actually happening in this conversation? What are "
+            "you noticing? What might you be missing? Note any friction "
+            "with tools or workflow. Be specific. Required before sleep.",
             MetaInput.model_json_schema(),
         )
         async def meta_tool(args: dict[str, Any]) -> dict[str, Any]:

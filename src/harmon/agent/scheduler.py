@@ -17,6 +17,7 @@ from harmon.agent.models import Message
 logger = logging.getLogger(__name__)
 
 SendCallback = Callable[[str], Awaitable[None]]
+AdvanceReadCallback = Callable[[], None]
 
 
 class _PendingReminder(BaseModel):
@@ -43,12 +44,12 @@ class Scheduler:
         send: SendCallback,
         ideas: list[str],
         transcript: list[Message],
-        stop_typing: Callable[[], None],
+        advance_read: AdvanceReadCallback | None = None,
     ) -> None:
         self._send = send
         self._ideas = ideas
         self._transcript = transcript
-        self._stop_typing = stop_typing
+        self._advance_read = advance_read
 
         # Wake mechanism
         self._wake: asyncio.Event = asyncio.Event()
@@ -81,6 +82,11 @@ class Scheduler:
         """Wake the sleep tool with a reason."""
         self._wake_reason = reason
         self._wake.set()
+
+    def consume_wake(self) -> None:
+        """Clear a pending wake event after the agent has read its cause."""
+        self._wake.clear()
+        self._wake_reason = None
 
     async def sleep(self, seconds: int) -> dict[str, Any]:
         """Block until timer expires or a wake event fires.
@@ -220,7 +226,6 @@ class Scheduler:
         """Scheduled message coroutine. Sends message but does NOT wake the agent."""
         try:
             await asyncio.sleep(delay)
-            self._stop_typing()
             await self._send(message)
             self._transcript.append(
                 Message(
@@ -229,6 +234,8 @@ class Scheduler:
                     timestamp=datetime.now().isoformat(),
                 )
             )
+            if self._advance_read:
+                self._advance_read()
             self._scheduled_msg = None
             self._scheduled_msg_fire_at = None
             self._scheduled_msg_task = None
@@ -278,7 +285,6 @@ class Scheduler:
         """Delayed reply coroutine."""
         try:
             await asyncio.sleep(delay)
-            self._stop_typing()
             await self._send(message)
             self._transcript.append(
                 Message(
@@ -287,6 +293,8 @@ class Scheduler:
                     timestamp=datetime.now().isoformat(),
                 )
             )
+            if self._advance_read:
+                self._advance_read()
             # Clean up completed tasks
             self._pending_replies = [
                 (t, m) for t, m in self._pending_replies if not t.done()
