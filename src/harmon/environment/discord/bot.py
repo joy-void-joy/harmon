@@ -22,6 +22,7 @@ class HarmonBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.dm_messages = True
+        intents.typing = True
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
