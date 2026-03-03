@@ -139,10 +139,18 @@ class DebounceInput(BaseModel):
     )
 
 
+class SleepFollowUp(BaseModel):
+    message: str = Field(description="Message to send during sleep")
+    delay_seconds: int = Field(
+        ge=1,
+        description="Seconds from sleep start to send this message",
+    )
+
+
 class SleepInput(BaseModel):
     seconds: int = Field(
         ge=1,
-        description="Maximum seconds to sleep; wakes early on user message, reminder, or debounce release",
+        description="How long to sleep — pick a value that matches your intent. Wakes early on user message, reminder, or debounce release.",
     )
     force: bool = Field(
         default=False,
@@ -157,6 +165,14 @@ class SleepInput(BaseModel):
         default=None,
         ge=1,
         description="Quiet period after activity starts (defaults to debounce_initial if omitted). Null = no debounce.",
+    )
+    wake_on_empty: bool = Field(
+        default=True,
+        description="Wake immediately if debounce_initial expires with no activity. When false, sleep continues for the full seconds duration.",
+    )
+    follow_ups: list[SleepFollowUp] = Field(
+        default_factory=list,
+        description="Messages to send at intervals during sleep. Cancel if user speaks (saved as ideas). Use for thread-pulls, different angles, or check-ins that fill silence.",
     )
 
 

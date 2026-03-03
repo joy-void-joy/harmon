@@ -137,14 +137,21 @@ class Scheduler:
         """Whether a wake event is already queued (sleep would return immediately)."""
         return self._wake.is_set()
 
-    def start_debounce(self, initial_seconds: int, quiet_seconds: int) -> None:
+    def start_debounce(
+        self,
+        initial_seconds: int,
+        quiet_seconds: int,
+        *,
+        wake_on_empty: bool = False,
+    ) -> None:
         """Start a debounce window. Replaces any existing window.
 
         Controls wake timing only — messages always go to the transcript
         and are readable via ``context`` regardless of debounce state.
 
         Phase 1 (initial): Wait up to ``initial_seconds`` for the first
-        message or typing event.  If nothing arrives, wake immediately.
+        message or typing event.  If nothing arrives: wake immediately
+        when ``wake_on_empty`` is True, otherwise silently deactivate.
         Phase 2 (quiet): Once activity is detected, wait ``quiet_seconds``
         after each event.  Wake when the quiet period elapses.
         """
@@ -162,7 +169,7 @@ class Scheduler:
             self._debounce_event.set()
 
         self._debounce_task = asyncio.create_task(
-            self._run_debounce(initial_seconds, quiet_seconds)
+            self._run_debounce(initial_seconds, quiet_seconds, wake_on_empty)
         )
 
     def extend_debounce(self) -> None:
@@ -171,7 +178,7 @@ class Scheduler:
             self._debounce_event.set()
 
     async def _run_debounce(
-        self, initial_seconds: int, quiet_seconds: int
+        self, initial_seconds: int, quiet_seconds: int, wake_on_empty: bool
     ) -> None:
         """Debounce timer: initial wait for activity, then quiet-period loop."""
         try:
@@ -183,7 +190,8 @@ class Scheduler:
                     self._debounce_event.wait(), timeout=initial_seconds
                 )
             except asyncio.TimeoutError:
-                self.wake("timer")
+                if wake_on_empty:
+                    self.wake("timer")
                 return
 
             # Phase 2: quiet-period loop (reset on each new event)
