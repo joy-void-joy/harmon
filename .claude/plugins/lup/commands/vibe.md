@@ -1,12 +1,12 @@
 ---
-allowed-tools: Read, Grep, Glob, AskUserQuestion
+allowed-tools: Read, Grep, Glob, Agent
 description: Something feels off
 argument-hint: <console log> <what feels off>
 ---
 
 # Vibe Check
 
-The user is sharing a console log and describing something that feels off. This could be tone, timing, workflow friction, a subtle bug, a broken flow — anything where the experience doesn't feel right. Pay special attention to the agent's tone and voice — how it sounds to the user matters as much as what it does.
+The user is sharing a console log and describing something that feels off. This could be tone, timing, workflow friction, a subtle bug, a broken flow — anything where the experience doesn't feel right.
 
 ## Input
 
@@ -35,38 +35,34 @@ The console log has these entry types:
 
 ### 1. Feel it first
 
-Read the log through the lens of the user's description. Don't jump to mechanics — sit with what they're describing and see if you feel it too. This might be a tone issue, a workflow that feels clunky, a bug that only shows under certain conditions, or a flow that breaks expectations.
+Read the log through the lens of the user's description. Don't jump to mechanics — sit with what they're describing and see if you feel it too.
 
-### 2. Ask if needed
+### 2. Reconstruct the experience
 
-If the description is vague or you're not sure what specifically feels off, use `AskUserQuestion` to explore. Good questions:
+Separate what the user experienced (their messages + reply tool calls) from the agent's inner world (thinking, notes, reflections). The gap between expectation and reality is where the vibe goes wrong.
 
-- "Is it more about what the agent says, or when/how it does things?"
-- "Does it feel like a bug, a workflow issue, or more of a tone thing?"
-- "Is there a specific moment where it went wrong, or is it the whole flow?"
+### 3. Name what you see
 
-Don't ask more than you need. One good question is better than three.
+Present your reading concisely, pointing at specific moments in the trace. This is the start of a conversation — not a final diagnosis, not a fix proposal. Name the pattern you see, then stop and let the user react.
 
-### 3. Reconstruct the experience
+### 4. Brainstorm
 
-Separate what the user experienced (their messages + reply tool calls) from the agent's inner world (thinking, notes, reflections). For workflow issues, trace the steps: what did the user do, what happened, what should have happened? The gap between expectation and reality is where the vibe goes wrong.
+**Do not jump to fixes.** Talk it through with the user first. Share hypotheses, ask what resonates, dig into source code together as questions arise. Build a shared understanding of the root cause before touching anything.
 
-### 4. Read the source
+Read source code as the conversation calls for it — don't front-load research. Start from what the trace tells you.
 
-Read the source code driving the behavior. Start with the most relevant files:
-- `src/harmon/agent/prompts.py` — System prompt (tone, personality)
-- `src/harmon/agent/core.py` — Agent orchestration (flow, logic)
-- `src/harmon/agent/tools/` — Tool implementations (bugs, edge cases)
-- `src/harmon/environment/` — Environment code (workflow, user-facing behavior)
+Key source files when needed:
+- `settings/parts/` — Prompt parts (personality, engagement, skills)
+- `src/harmon/agent/core.py` — Agent orchestration
+- `src/harmon/agent/tools/` — Tool implementations
+- `src/harmon/environment/` — Environment code
 
-Follow the thread — if the issue is in a tool, read the tool. If it's in how a cog handles events, read the cog.
+### 5. Converge
 
-### 5. Propose changes
-
-Show what to change — prompt wording, tool behavior, timing defaults — with before/after edits. Use `AskUserQuestion` to check direction before making big changes.
+Only after agreement on what's wrong, propose specific changes. Wait for the user to greenlight before editing.
 
 ## Anti-patterns
 
-- Don't lecture about what "good listening" looks like. The user knows; that's why they noticed something is off.
-- Don't list ten possible causes. Find the one that matches the feeling.
+- Don't jump to code fixes before the user confirms the diagnosis.
+- Don't front-load massive research. Start from the trace, dig into source as needed.
 - Don't hedge. If you see it, name it.
