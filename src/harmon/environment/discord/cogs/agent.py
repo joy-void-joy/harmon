@@ -109,7 +109,12 @@ class AgentCog(commands.Cog):
         _when: datetime,
     ) -> None:
         """Notify agent session when user starts typing."""
-        logger.debug("on_typing: user=%s channel=%s type=%s", user.id, channel, type(channel).__name__)
+        logger.debug(
+            "on_typing: user=%s channel=%s type=%s",
+            user.id,
+            channel,
+            type(channel).__name__,
+        )
         if user.bot:
             return
         if not isinstance(channel, discord.DMChannel):
