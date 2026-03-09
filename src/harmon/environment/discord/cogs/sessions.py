@@ -1,5 +1,7 @@
 """/session slash command for managing sessions."""
 
+from typing import cast
+
 from discord import Interaction, app_commands
 from discord.ext import commands
 
@@ -38,7 +40,7 @@ class SessionCog(commands.Cog):
             await self._switch_session(interaction, user_id, action)
 
     async def _new_session(self, interaction: Interaction, user_id: str) -> None:
-        agent_cog: AgentCog | None = self.bot.get_cog("AgentCog")  # type: ignore[assignment]
+        agent_cog = cast(AgentCog | None, self.bot.get_cog("AgentCog"))
         if agent_cog is not None:
             agent_cog.invalidate_session(user_id)
 
@@ -84,7 +86,7 @@ class SessionCog(commands.Cog):
             )
             return
 
-        agent_cog: AgentCog | None = self.bot.get_cog("AgentCog")  # type: ignore[assignment]
+        agent_cog = cast(AgentCog | None, self.bot.get_cog("AgentCog"))
         if agent_cog is not None:
             agent_cog.invalidate_session(user_id)
 

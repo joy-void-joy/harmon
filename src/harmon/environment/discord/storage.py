@@ -10,6 +10,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from harmon.agent.models import Conversation, Message, UserProfile
@@ -100,7 +101,7 @@ def create_session(user_id: str) -> Conversation:
 def append_message(
     user_id: str,
     session_id: str,
-    role: str,
+    role: Literal["user", "assistant"],
     content: str,
 ) -> Conversation:
     """Append a message to a conversation and save."""
@@ -110,7 +111,7 @@ def append_message(
 
     now = datetime.now().isoformat()
     conversation.messages.append(
-        Message(role=role, content=content, timestamp=now)  # type: ignore[arg-type]
+        Message(role=role, content=content, timestamp=now)
     )
     conversation.updated_at = now
     save_conversation(conversation)

@@ -19,7 +19,7 @@ Usage:
 """
 
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from claude_agent_sdk import HookMatcher
 from claude_agent_sdk.types import HookContext, SyncHookJSONOutput
@@ -68,15 +68,18 @@ def merge_hooks(base: HooksConfig, additional: HooksConfig) -> HooksConfig:
     Returns:
         New HooksConfig with combined matchers.
     """
-    merged: HooksConfig = dict(base)  # type: ignore[assignment]
+    merged: dict[str, list[HookMatcher]] = cast(dict[str, list[HookMatcher]], dict(base))
+    additional_dict: dict[str, list[HookMatcher]] = cast(
+        dict[str, list[HookMatcher]], dict(additional)
+    )
 
-    for event in additional:
+    for event, hooks in additional_dict.items():
         if event in merged:
-            merged[event] = merged[event] + additional[event]  # type: ignore[literal-required]
+            merged[event] = merged[event] + hooks
         else:
-            merged[event] = additional[event]  # type: ignore[literal-required]
+            merged[event] = hooks
 
-    return merged
+    return cast(HooksConfig, merged)
 
 
 def create_tool_allowlist_hook(
