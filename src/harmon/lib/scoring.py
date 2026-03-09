@@ -21,16 +21,13 @@ SCORES_CSV_PATH = Path("./notes/scores.csv")
 
 CSV_COLUMNS = [
     "session_id",
-    "task_id",
     "agent_version",
     "timestamp",
-    "summary",
-    "confidence",
+    "message_count",
     "duration_seconds",
     "cost_usd",
     "input_tokens",
     "output_tokens",
-    "outcome",
     # Add domain-specific columns here
 ]
 
@@ -48,18 +45,15 @@ def build_score_row(result: SessionResult) -> dict[str, str]:
 
     return {
         "session_id": result.session_id,
-        "task_id": result.task_id or "",
         "agent_version": result.agent_version,
         "timestamp": result.timestamp,
-        "summary": result.output.summary[:80],
-        "confidence": f"{result.output.confidence:.4f}",
+        "message_count": str(result.message_count),
         "duration_seconds": f"{result.duration_seconds:.1f}"
         if result.duration_seconds
         else "",
         "cost_usd": f"{result.cost_usd:.4f}" if result.cost_usd else "",
         "input_tokens": token_input,
         "output_tokens": token_output,
-        "outcome": result.outcome or "",
     }
 
 
@@ -69,7 +63,7 @@ def rebuild_scores_csv(results: list[SessionResult]) -> int:
     Returns the number of rows written.
     """
     rows = [build_score_row(r) for r in results]
-    rows.sort(key=lambda r: (r["task_id"], r["timestamp"]))
+    rows.sort(key=lambda r: r["timestamp"])
 
     SCORES_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
     with SCORES_CSV_PATH.open("w", newline="", encoding="utf-8") as f:

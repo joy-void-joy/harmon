@@ -156,11 +156,13 @@ def format_history_for_context(
 
     for session in sessions[-max_sessions:]:
         lines.append(f"### {session.timestamp}")
-        lines.append(f"**Confidence**: {session.output.confidence:.1%}")
-        lines.append(f"**Summary**: {session.output.summary[:200]}...")
+        lines.append(f"**Messages**: {session.message_count}")
 
-        if hasattr(session, "outcome") and session.outcome:
-            lines.append(f"**Outcome**: {session.outcome}")
+        if session.self_assessment:
+            lines.append(f"**Assessment**: {session.self_assessment[:200]}...")
+
+        if session.user_feedback:
+            lines.append(f"**Feedback**: {session.user_feedback[:200]}...")
 
         lines.append("")
 
