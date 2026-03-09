@@ -22,7 +22,6 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
-    ContentBlock,
     HookMatcher,
     ResultMessage,
     SystemMessage,
@@ -42,6 +41,7 @@ from harmon.agent.models import (
     IdeasInput,
     Message,
     NotesInput,
+    ReadNotesInput,
     ReadTraceInput,
     ReadTranscriptInput,
     MetaInput,
@@ -57,23 +57,23 @@ from harmon.lib.trace import TraceLogger, print_block
 logger = logging.getLogger(__name__)
 
 OBSERVER_SYSTEM_PROMPT = """\
-You are a background observer for a conversation agent. You receive \
-new transcript messages and maintain structured notes that the main \
-agent uses for context.
+You are a background observer for a conversation agent. Each turn you \
+receive new transcript messages and write a note the agent reads for \
+context.
 
-Each turn, you receive: new messages, your current notes, and the \
-current ideas list. Update your notes based on what changed.
+Write a concise summary — what the agent needs to understand the \
+conversation if earlier messages scrolled out of context. Include \
+specifics: names, stories, claims, examples, the user's mood and \
+what they care about right now. Keep it short — a few sentences to \
+a short paragraph. No headers, no bullet lists, no numbered items.
 
-Maintain these notes (use the notes tool with these keys):
-- **themes**: Key themes being explored (comma-separated)
-- **user_state**: User's current emotional/mental state (one sentence)
-- **phase**: Conversation phase — opening, exploring, deepening, closing
-- **explored**: What has been covered so far (comma-separated)
-- **unexplored**: Threads worth exploring that haven't been touched
-- **suggestion**: What the main agent should consider doing next
+Describe context only — never prescribe behavior. No "What Agent \
+Should Do" sections, no action items, no directives. The agent \
+decides how to act; you provide the picture it acts on.
 
-Keep each note concise — one to three sentences max. Update only what \
-changed. Incorporate parked ideas into your suggestions when relevant.\
+If the new messages are trivial fragments (e.g. "Well like", "And the \
+thing is"), skip the update entirely — not every message needs a new \
+note. Only write when the picture meaningfully changed.\
 """
 
 TRACES_PATH = Path("./notes/traces")
@@ -152,7 +152,7 @@ class AgentSession:
 
         # Per-session state (tools read/write these)
         self.transcript: list[Message] = []
-        self.notes: dict[str, str] = {}
+        self.notes: list[str] = []
         self.ideas: list[str] = []
 
         # Pull-based message reading: tracks how far the agent has read
@@ -175,20 +175,18 @@ class AgentSession:
         # indicators expire after 10s with no refresh.
         self._typing_start: datetime | None = None
         self._last_typing_event: float | None = None
+        self._last_context_time: float | None = None
         self._last_message_time: float | None = None
         self._user_typing = False
 
         # Typing indicator: shown during thinking and around message sends
         self._thinking_typing_ctx: Any = None
 
-        # Suppress typing indicator during empty wake cycles (no unread messages).
-        # Cleared when context reads unread user messages or reply sends.
-        self._suppress_typing: bool = True
-
         # Track whether this turn had meaningful activity (unread messages or replies).
         # When false, meta is not required before sleep.
         self._turn_had_activity: bool = False
 
+        self._content_block_count: int = 0
         self._message_count: int = 0
         self._replies_since_wake: int = 0
         self._last_reply_time: float | None = None
@@ -240,6 +238,19 @@ class AgentSession:
 
     # Discord typing indicators expire after 10s without refresh.
     _TYPING_STALE_SECONDS = 12
+
+    # Allow replies if context was read within this window, even if
+    # new messages arrived since.  Prevents deadlock in rapid-fire
+    # conversations where unread_user_count is perpetually > 0.
+    # 8s gives the agent time to process a block and send a brief ack.
+    _REPLY_GRACE_SECONDS = 8
+
+    def _context_is_fresh(self) -> bool:
+        """Whether context was read recently enough to allow replies."""
+        if self._last_context_time is None:
+            return False
+        elapsed = asyncio.get_running_loop().time() - self._last_context_time
+        return elapsed <= self._REPLY_GRACE_SECONDS
 
     @property
     def user_typing(self) -> bool:
@@ -397,38 +408,6 @@ class AgentSession:
                 reason="You cannot end your turn. Use sleep to pause between turns.",
             )
 
-        async def pending_message_guard(
-            input_data: Any,
-            _tool_use_id: str | None,
-            _context: HookContext,
-        ) -> SyncHookJSONOutput:
-            """Block action tools when unread user messages exist."""
-            tool_input = input_data.get("tool_input", {})
-            if tool_input.get("force", False):
-                return SyncHookJSONOutput()
-            if tool_input.get("debounce_initial") is not None:
-                return SyncHookJSONOutput()
-            if self.scheduler.debounce_active:
-                return SyncHookJSONOutput()
-            if self.scheduler.wake_pending:
-                return SyncHookJSONOutput()
-
-            unread_count = sum(
-                1
-                for m in self.transcript[self._last_read_index :]
-                if m.role == "user"
-            )
-            if not unread_count:
-                return SyncHookJSONOutput()
-
-            return SyncHookJSONOutput(
-                decision="block",
-                reason=(
-                    f"Blocked — {unread_count} unread message(s). "
-                    "Call context first."
-                ),
-            )
-
         async def meta_before_sleep(
             input_data: Any,
             _tool_use_id: str | None,
@@ -457,15 +436,7 @@ class AgentSession:
                     HookMatcher(matcher="Read", hooks=[read_guard]),
                     HookMatcher(
                         matcher="mcp__messages__sleep",
-                        hooks=[pending_message_guard, meta_before_sleep],
-                    ),
-                    HookMatcher(
-                        matcher="mcp__messages__schedule_message",
-                        hooks=[pending_message_guard],
-                    ),
-                    HookMatcher(
-                        matcher="mcp__messages__remind",
-                        hooks=[pending_message_guard],
+                        hooks=[meta_before_sleep],
                     ),
                 ],
                 "Stop": [HookMatcher(hooks=[reply_guard])],
@@ -481,6 +452,7 @@ class AgentSession:
                 "mcp__messages__meta",
                 "mcp__messages__read_transcript",
                 "mcp__messages__read_trace",
+                "mcp__messages__read_notes",
                 "mcp__messages__context",
             ],
             extra_args={"no-session-persistence": None},
@@ -510,18 +482,17 @@ class AgentSession:
         match msg:
             case AssistantMessage():
                 for block in msg.content:
-                    block_: ContentBlock = block  # type: ignore[assignment]
-                    if isinstance(block_, (ThinkingBlock, TextBlock)):
-                        if not self._suppress_typing:
+                    if isinstance(block, (ThinkingBlock, TextBlock)):
+                        self._content_block_count += 1
+                        if self._content_block_count >= 2:
                             await self._ensure_typing()
-                    print_block(block_)
-                    self.trace_logger.log_block(block_)
+                    print_block(block)
+                    self.trace_logger.log_block(block)
             case UserMessage():
                 if isinstance(msg.content, list):
                     for block in msg.content:
-                        block_: ContentBlock = block  # type: ignore[assignment]
-                        print_block(block_)
-                        self.trace_logger.log_block(block_)
+                        print_block(block)
+                        self.trace_logger.log_block(block)
             case ResultMessage():
                 if msg.is_error:
                     logger.error("Agent error in %s: %s", self.session_id, msg.result)
@@ -532,8 +503,12 @@ class AgentSession:
     # Context builder (shared by sleep + context tools)
     # ------------------------------------------------------------------
 
-    def _build_context(self, last_messages: int = 5) -> dict[str, Any]:
-        """Build context state and advance the read pointer."""
+    def _build_context(self) -> dict[str, Any]:
+        """Build context state and advance the read pointer.
+
+        Returns only unread messages and the latest observer note.
+        Use read_transcript for history, read_notes for note history.
+        """
         now = datetime.now()
         loop = asyncio.get_running_loop()
         name = self.display_name or self.user_id
@@ -565,10 +540,8 @@ class AgentSession:
             )
         result["replies_this_turn"] = self._replies_since_wake
 
-        # Messages: read history and unread as separate lists, no overlap
+        # Unread messages only
         unread_start = self._last_read_index
-        history_start = max(0, unread_start - last_messages)
-        read_history = self.transcript[history_start:unread_start]
         unread = self.transcript[unread_start:]
         self._last_read_index = len(self.transcript)
 
@@ -576,14 +549,13 @@ class AgentSession:
         # prevents sleep from returning immediately on a stale wake event.
         has_unread_user = any(m.role == "user" for m in unread)
         if has_unread_user:
-            self._suppress_typing = False
             self._turn_had_activity = True
         if has_unread_user and not self.scheduler.debounce_active:
             self.scheduler.consume_wake()
 
-        fmt = lambda m: _format_message(m, now, name)
-        if read_history:
-            result["messages"] = [fmt(m) for m in read_history]
+        def fmt(m: Message) -> dict[str, Any]:
+            return _format_message(m, now, name)
+
         if unread:
             result["unread_messages"] = [fmt(m) for m in unread]
 
@@ -592,9 +564,27 @@ class AgentSession:
 
         result.update(self.scheduler.get_state())
         if self.notes:
-            result["notes"] = dict(self.notes)
+            result["latest_note"] = self.notes[-1]
 
+        self._last_context_time = loop.time()
         return result
+
+    def _unread_user_count(self) -> int:
+        """Count unread user messages since last read pointer."""
+        return sum(
+            1 for m in self.transcript[self._last_read_index :] if m.role == "user"
+        )
+
+    def _build_blocked_response(self, tool_name: str) -> dict[str, Any]:
+        """Build an OK response with blocked flag + full context.
+
+        Uses _mcp_ok (not error) because the agent IS getting useful data.
+        _build_context() advances the read pointer, so a retry succeeds.
+        """
+        ctx = self._build_context()
+        ctx["blocked"] = True
+        ctx["blocked_tool"] = tool_name
+        return _mcp_ok(json.dumps(ctx, indent=2))
 
     # ------------------------------------------------------------------
     # Tools
@@ -609,15 +599,17 @@ class AgentSession:
             "reply",
             "Send a message to the user. Text output and thinking "
             "don't reach them — this is the only way to communicate. "
-            "One message is the default. Delayed messages cancel if "
-            "the user speaks first (cancelled text becomes an idea). "
-            "Sending also cancels any pending scheduled_message. "
-            "Two uses for batching with delay_seconds: "
-            "immediate reactions (e.g., 'oh' at 0s, 'yeah' at 2s) "
-            "and follow-ups spaced across your sleep window "
-            "(e.g., reply at 0s, a thread-pull at 40s, a different "
-            "angle at 90s). The user can't see you sleeping — "
-            "they just see silence. Fill it.",
+            "One message is the default. For a sequence of short "
+            "reactions you can batch with staggered delay_seconds "
+            "(e.g., 'oh' at 0s, 'tell me more' at 2s). "
+            "If it's one thought, send one message. "
+            "Blocked with context when unread messages exist and "
+            "context isn't fresh — read the returned messages and "
+            "retry immediately (the block advances the read pointer, "
+            "so the retry succeeds). "
+            "Delayed messages cancel if the user speaks first "
+            "(cancelled text becomes an idea). Sending also cancels "
+            "any pending scheduled_message.",
             ReplyInput.model_json_schema(),
         )
         async def reply_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -626,17 +618,8 @@ class AgentSession:
             except ValidationError as e:
                 return _mcp_error(str(e))
 
-            # Block if there are unread user messages
-            unread_count = sum(
-                1
-                for m in session.transcript[session._last_read_index :]
-                if m.role == "user"
-            )
-            if unread_count:
-                return _mcp_error(
-                    f"Blocked — {unread_count} unread message(s). "
-                    "Call context first."
-                )
+            if session._unread_user_count() > 0 and not session._context_is_fresh():
+                return session._build_blocked_response("reply")
 
             sent = 0
             scheduled = 0
@@ -659,7 +642,6 @@ class AgentSession:
 
             # Track pacing
             if sent:
-                session._suppress_typing = False
                 session._turn_had_activity = True
                 session._observer_wake.set()
                 session._replies_since_wake += sent
@@ -677,7 +659,14 @@ class AgentSession:
                 parts.append(f"{sent} sent")
             if scheduled:
                 parts.append(f"{scheduled} scheduled")
-            if session.user_typing:
+            new_since_context = sum(
+                1
+                for m in session.transcript[session._last_read_index :]
+                if m.role == "user"
+            )
+            if new_since_context:
+                parts.append(f"{new_since_context} new message(s) since last context")
+            elif session.user_typing:
                 parts.append("user is typing")
             return _mcp_ok(", ".join(parts) + ".")
 
@@ -696,6 +685,14 @@ class AgentSession:
                 inp = ScheduleMessageInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
+
+            if (
+                not session.scheduler.debounce_active
+                and not session.scheduler.wake_pending
+                and session._unread_user_count() > 0
+            ):
+                return session._build_blocked_response("schedule_message")
+
             session.scheduler.start_scheduled_message(inp.message, inp.delay_seconds)
             return _mcp_ok(f"Message scheduled in {inp.delay_seconds}s.")
 
@@ -726,23 +723,25 @@ class AgentSession:
 
         @tool(
             "sleep",
-            "Pause for exactly seconds — that's the actual duration, so "
-            "pick a value that matches your intent (8s for a brief pause, "
-            "120s for a long idle). Wakes early on user message or "
-            "reminder. You MUST call meta before sleeping. Returns wake "
-            "reason only — call context after waking to read messages. "
-            "follow_ups: messages sent at intervals during sleep — use "
-            "for thread-pulls, different angles, or check-ins that fill "
-            "silence. They cancel if the user speaks (saved as ideas). "
-            "Debounce (debounce_initial/debounce_quiet) batches "
-            "multi-message streams: if activity arrives within "
-            "debounce_initial, holds wake until quiet period elapses. "
-            "wake_on_empty (default true): if debounce_initial expires "
-            "with no activity, wake immediately instead of sleeping "
-            "the full duration. Set false for long sleeps where debounce "
+            "Pause until timer expires or an event occurs (user "
+            "message, reminder). The ONLY blocking tool — all "
+            "others return immediately. You MUST call meta before "
+            "sleeping. Returns context on wake. "
+            "FOLLOW-UPS: Include follow_ups when sleeping after a "
+            "reply — a thread to pull, a question about something "
+            "they said, a different angle. They send at timed "
+            "intervals and cancel if the user speaks (saved as "
+            "ideas). Default to including one unless the reply is "
+            "a direct question the user will obviously answer. "
+            "DEBOUNCE: debounce_initial/debounce_quiet batch "
+            "multi-message streams. Activity within debounce_initial "
+            "starts quiet-period tracking; wake fires when quiet "
+            "period elapses. wake_on_empty (default true): wake "
+            "immediately if debounce_initial expires with no "
+            "activity; set false for long sleeps where debounce "
             "is just a filter. "
-            "Blocked when unread messages "
-            "exist — use force=true or debounce_initial to bypass.",
+            "Blocked when unread messages exist — use force=true "
+            "or debounce_initial to bypass.",
             SleepInput.model_json_schema(),
         )
         async def sleep_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -750,6 +749,15 @@ class AgentSession:
                 inp = SleepInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
+
+            if (
+                not inp.force
+                and inp.debounce_initial is None
+                and not session.scheduler.debounce_active
+                and not session.scheduler.wake_pending
+                and session._unread_user_count() > 0
+            ):
+                return session._build_blocked_response("sleep")
 
             if inp.debounce_initial is not None:
                 session.scheduler.start_debounce(
@@ -761,15 +769,15 @@ class AgentSession:
             for fu in inp.follow_ups:
                 session.scheduler.add_reply(fu.message, fu.delay_seconds)
 
-            session._suppress_typing = True
+            session._content_block_count = 0
             session._turn_had_activity = False
             session.scheduler.meta_recorded = False
             await session._cancel_typing()
             session._replies_since_wake = 0
-            result = await session.scheduler.sleep(inp.seconds)
-            result["time"] = datetime.now().strftime("%H:%M:%S")
-
-            return _mcp_ok(json.dumps(result, indent=2))
+            sleep_result = await session.scheduler.sleep(inp.seconds)
+            ctx = session._build_context()
+            ctx.update(sleep_result)  # reason, fired_reminders merge on top
+            return _mcp_ok(json.dumps(ctx, indent=2))
 
         @tool(
             "remind",
@@ -786,6 +794,14 @@ class AgentSession:
                 inp = RemindInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
+
+            if (
+                not session.scheduler.debounce_active
+                and not session.scheduler.wake_pending
+                and session._unread_user_count() > 0
+            ):
+                return session._build_blocked_response("remind")
+
             session.scheduler.add_reminder(inp.label, inp.delay_seconds)
             return _mcp_ok(f"Reminder '{inp.label}' set for {inp.delay_seconds}s.")
 
@@ -794,8 +810,7 @@ class AgentSession:
         @tool(
             "ideas",
             "Capture threads worth exploring later — interesting angles, "
-            "questions to revisit, connections you notice. Cancelled replies "
-            "and scheduled messages automatically become ideas too. Use 'set' to "
+            "questions to revisit, connections you notice. Use 'set' to "
             "replace the entire list at once after reorganizing.",
             IdeasInput.model_json_schema(),
         )
@@ -849,8 +864,10 @@ class AgentSession:
         @tool(
             "read_transcript",
             "Read the conversation transcript (user messages and your "
-            "replies only). Use after_n/before_n to slice: after_n=-10 "
-            "for last 10, after_n=5 for index 5 onward.",
+            "replies only). The primary way to look back at older "
+            "messages — context only returns unread. Use after_n/"
+            "before_n to slice: after_n=-10 for last 10, after_n=5 "
+            "for index 5 onward.",
             ReadTranscriptInput.model_json_schema(),
         )
         async def read_transcript_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -890,26 +907,48 @@ class AgentSession:
             return _mcp_ok(content)
 
         @tool(
+            "read_notes",
+            "Read observer notes — summaries maintained by a background "
+            "observer. Each note is a complete picture of the conversation "
+            "when written. Context returns only the latest; use this to "
+            "see how topics evolved or recall earlier context.",
+            ReadNotesInput.model_json_schema(),
+        )
+        async def read_notes_tool(args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                inp = ReadNotesInput.model_validate(args)
+            except ValidationError as e:
+                return _mcp_error(str(e))
+
+            if not session.notes:
+                return _mcp_ok("No notes yet.")
+
+            recent = session.notes[-inp.last_n :]
+            lines = []
+            total = len(session.notes)
+            for i, note in enumerate(reversed(recent)):
+                lines.append(f"--- Note {total - i} of {total} ---\n{note}")
+            return _mcp_ok("\n\n".join(lines))
+
+        @tool(
             "context",
-            "Get current state and read new messages. Returns two "
-            "separate lists: messages (read history) and "
-            "unread_messages (new since last call), with no overlap. "
-            "Each message has role, name (for user messages), content, "
-            "ago_seconds, and typing_duration_seconds. Also returns "
-            "total_messages, typing state (user_typing + "
-            "user_typing_seconds or last_typing_ago_seconds), and "
-            "timing (last_message_ago_seconds, "
-            "your_last_reply_ago_seconds). last_messages controls "
-            "history depth (default 5, 0 = unread only).",
+            "Get current state and read new messages. Returns "
+            "unread_messages (new since last call) with role, name, "
+            "content, ago_seconds, and typing_duration_seconds. Also "
+            "returns total_messages, typing state (user_typing + "
+            "user_typing_seconds or last_typing_ago_seconds), timing "
+            "(last_message_ago_seconds, your_last_reply_ago_seconds), "
+            "and the latest observer note. Use read_transcript for "
+            "older messages; use read_notes for note history.",
             ContextInput.model_json_schema(),
         )
         async def context_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
-                inp = ContextInput.model_validate(args)
+                ContextInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
 
-            result = session._build_context(inp.last_messages)
+            result = session._build_context()
             return _mcp_ok(json.dumps(result, indent=2))
 
         return [
@@ -922,6 +961,7 @@ class AgentSession:
             meta_tool,
             read_transcript_tool,
             read_trace_tool,
+            read_notes_tool,
             context_tool,
         ]
 
@@ -934,10 +974,10 @@ class AgentSession:
 
         @tool(
             "notes",
-            "Read or write session notes. These are visible to the main "
-            "agent in its context. Keep notes concise and structured. "
-            "Recommended keys: themes, user_state, phase, explored, "
-            "unexplored, suggestion.",
+            "Write a complete summary of the conversation so far. "
+            "This replaces your previous note — include everything "
+            "the agent needs. The agent sees your last few notes "
+            "for temporal context.",
             NotesInput.model_json_schema(),
         )
         async def notes_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -945,21 +985,9 @@ class AgentSession:
                 inp = NotesInput.model_validate(args)
             except ValidationError as e:
                 return _mcp_error(str(e))
-            match inp.action:
-                case "write":
-                    session.notes[inp.key] = inp.content
-                    return _mcp_ok(f"Note '{inp.key}' saved.")
-                case "read":
-                    val = session.notes.get(inp.key)
-                    return _mcp_ok(val) if val else _mcp_ok(f"No note '{inp.key}'.")
-                case "list":
-                    keys = list(session.notes.keys())
-                    return _mcp_ok("\n".join(keys) or "No notes.")
-                case "delete":
-                    if session.notes.pop(inp.key, None) is None:
-                        return _mcp_ok(f"No note '{inp.key}'.")
-                    return _mcp_ok(f"Deleted '{inp.key}'.")
-            return _mcp_error(f"Unknown action: {inp.action}")
+            session.notes.append(inp.content)
+            logger.info("Observer note: %s", inp.content)
+            return _mcp_ok(f"Note saved ({len(session.notes)} total).")
 
         return [notes_tool]
 
@@ -977,6 +1005,18 @@ class AgentSession:
             await self._observer_wake.wait()
             self._observer_wake.clear()
 
+            # Debounce: wait for a quiet period so rapid messages
+            # get batched into one observer turn.
+            _OBSERVER_DEBOUNCE = 3
+            while True:
+                try:
+                    await asyncio.wait_for(
+                        self._observer_wake.wait(), timeout=_OBSERVER_DEBOUNCE
+                    )
+                    self._observer_wake.clear()
+                except TimeoutError:
+                    break
+
             start = self._observer_read_index
             end = len(self.transcript)
             if end <= start:
@@ -985,7 +1025,7 @@ class AgentSession:
             msgs = self.transcript[start:end]
 
             msgs_text = "\n".join(f"[{m.role}] {m.content}" for m in msgs)
-            notes_text = json.dumps(self.notes, indent=2) if self.notes else "{}"
+            last_note = self.notes[-1] if self.notes else "(none yet)"
             ideas_text = (
                 "\n".join(f"- {i}" for i in self.ideas) if self.ideas else "none"
             )
@@ -996,9 +1036,8 @@ class AgentSession:
                     "role": "user",
                     "content": (
                         f"New messages:\n{msgs_text}\n\n"
-                        f"Current notes:\n{notes_text}\n\n"
-                        f"Current ideas:\n{ideas_text}\n\n"
-                        "Update your notes as needed."
+                        f"Your last note:\n{last_note}\n\n"
+                        f"Agent ideas:\n{ideas_text}"
                     ),
                 },
             }
@@ -1015,7 +1054,7 @@ class AgentSession:
         options = ClaudeAgentOptions(
             model="claude-opus-4-6",
             system_prompt=OBSERVER_SYSTEM_PROMPT,
-            max_thinking_tokens=128_000,
+            max_thinking_tokens=128_000 - 1,
             permission_mode="bypassPermissions",
             mcp_servers={"observer": server},
             allowed_tools=["mcp__observer__notes"],
@@ -1026,11 +1065,21 @@ class AgentSession:
             client = ClaudeSDKClient(options=options)
             await client.connect(self._observer_message_generator())
             try:
-                async for _msg in client.receive_messages():
-                    pass
+                async for msg in client.receive_messages():
+                    self._handle_observer_response(msg)
             finally:
                 await client.disconnect()
         except asyncio.CancelledError:
             pass
         except Exception:
             logger.exception("Observer crashed in session %s", self.session_id)
+
+    def _handle_observer_response(self, msg: object) -> None:
+        """Log observer agent messages with a distinct prefix."""
+        match msg:
+            case AssistantMessage():
+                for block in msg.content:
+                    print_block(block, prefix="  📝 ")
+            case ResultMessage():
+                if msg.is_error:
+                    logger.error("Observer error: %s", msg.result)

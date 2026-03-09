@@ -7,6 +7,7 @@ from harmon.agent.models import (
     ContextInput,
     DebounceInput,
     IdeasInput,
+    ReadNotesInput,
     ReadTraceInput,
     RemindInput,
     ScheduleMessageInput,
@@ -71,25 +72,27 @@ class TestRemindInput:
 
 
 class TestContextInput:
-    def test_defaults(self) -> None:
+    def test_empty_model(self) -> None:
         inp = ContextInput()
-        assert inp.last_messages == 5
+        assert isinstance(inp, ContextInput)
 
-    def test_custom_value(self) -> None:
-        inp = ContextInput(last_messages=10)
-        assert inp.last_messages == 10
 
-    def test_zero_allowed(self) -> None:
-        inp = ContextInput(last_messages=0)
-        assert inp.last_messages == 0
+class TestReadNotesInput:
+    def test_defaults(self) -> None:
+        inp = ReadNotesInput()
+        assert inp.last_n == 5
 
-    def test_rejects_negative(self) -> None:
+    def test_custom(self) -> None:
+        inp = ReadNotesInput(last_n=10)
+        assert inp.last_n == 10
+
+    def test_rejects_zero(self) -> None:
         with pytest.raises(ValidationError):
-            ContextInput(last_messages=-1)
+            ReadNotesInput(last_n=0)
 
     def test_rejects_over_max(self) -> None:
         with pytest.raises(ValidationError):
-            ContextInput(last_messages=51)
+            ReadNotesInput(last_n=51)
 
 
 class TestReadTraceInput:

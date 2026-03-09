@@ -140,10 +140,12 @@ class DebounceInput(BaseModel):
 
 
 class SleepFollowUp(BaseModel):
-    message: str = Field(description="Message to send during sleep")
+    message: str = Field(
+        description="A genuine thread-pull — something you'd say unprompted. Not filler or restatements."
+    )
     delay_seconds: int = Field(
         ge=1,
-        description="Seconds from sleep start to send this message",
+        description="Seconds from sleep start. Typical: 30-60s for a first follow-up.",
     )
 
 
@@ -168,11 +170,11 @@ class SleepInput(BaseModel):
     )
     wake_on_empty: bool = Field(
         default=True,
-        description="Wake immediately if debounce_initial expires with no activity. When false, sleep continues for the full seconds duration.",
+        description="Wake immediately if debounce_initial expires with no activity. Set false for long sleeps where debounce is just a filter (not the primary wake mechanism) — e.g. sleeping 120s with debounce as a batching layer.",
     )
     follow_ups: list[SleepFollowUp] = Field(
         default_factory=list,
-        description="Messages to send at intervals during sleep. Cancel if user speaks (saved as ideas). Use for thread-pulls, different angles, or check-ins that fill silence.",
+        description="Messages sent at timed intervals during sleep. Cancel if user speaks (saved as ideas). Include by default when sleeping after a reply — a thread to pull, a question, a different angle. Skip only when the reply is a direct question the user will obviously answer or when debouncing mid-stream.",
     )
 
 
@@ -188,8 +190,6 @@ class RemindInput(BaseModel):
     delay_seconds: int = Field(ge=1, description="Seconds until reminder fires")
 
 
-
-
 class ReadTraceInput(BaseModel):
     after_n: int | None = Field(
         default=None, description="Start index; negative = last N entries"
@@ -198,9 +198,7 @@ class ReadTraceInput(BaseModel):
 
 
 class NotesInput(BaseModel):
-    action: Literal["write", "read", "list", "delete"]
-    key: str = Field(default="", description="Note identifier")
-    content: str = Field(default="", description="Note content (for write)")
+    content: str = Field(description="Complete summary of the conversation so far")
 
 
 class IdeasInput(BaseModel):
@@ -218,12 +216,7 @@ class MetaInput(BaseModel):
 
 
 class ContextInput(BaseModel):
-    last_messages: int = Field(
-        default=5,
-        ge=0,
-        le=50,
-        description="Number of recent transcript messages to include (0 = unread only)",
-    )
+    pass
 
 
 class ReadTranscriptInput(BaseModel):
@@ -231,3 +224,12 @@ class ReadTranscriptInput(BaseModel):
         default=None, description="Start index; negative = last N messages"
     )
     before_n: int | None = Field(default=None, description="End index (exclusive)")
+
+
+class ReadNotesInput(BaseModel):
+    last_n: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="Number of recent notes to return (newest first).",
+    )

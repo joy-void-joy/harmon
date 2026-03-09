@@ -221,11 +221,9 @@ class Scheduler:
         )
 
     def cancel_scheduled_message(self) -> None:
-        """Cancel the pending scheduled message, saving it as an idea."""
+        """Cancel the pending scheduled message."""
         if self._scheduled_msg_task and not self._scheduled_msg_task.done():
             self._scheduled_msg_task.cancel()
-            if self._scheduled_msg:
-                self._ideas.append(self._scheduled_msg)
         self._scheduled_msg = None
         self._scheduled_msg_fire_at = None
         self._scheduled_msg_task = None
@@ -282,11 +280,10 @@ class Scheduler:
         self._pending_replies.append((task, message))
 
     def cancel_replies(self) -> None:
-        """Cancel all pending delayed replies, saving them as ideas."""
-        for task, message in self._pending_replies:
+        """Cancel all pending delayed replies."""
+        for task, _message in self._pending_replies:
             if not task.done():
                 task.cancel()
-                self._ideas.append(message)
         self._pending_replies.clear()
 
     async def _run_reply(self, message: str, delay: int) -> None:
